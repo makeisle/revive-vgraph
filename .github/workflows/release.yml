@@ -28,13 +28,18 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          # 정적 링크 — glibc 버전에 묶이지 않는 배포본
+            # 저장 암호화(SQLCipher, OpenSSL 소스 빌드). 공용 칸 엔진(serve --require-data-key)에 필요하다.
+            features: vgraph-mcp/sqlcipher-vendored
+          # 정적 링크 — glibc 버전에 묶이지 않는 배포본.
+          # 저장 암호화는 켜지 않는다: musl-gcc 로 OpenSSL(openssl-src)을 소스 빌드할 수 있는지 확인하지 못했다.
+          # 이 배포본은 --require-data-key 로 시작되지 않는다.
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             apt: musl-tools
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             apt: gcc-aarch64-linux-gnu
+            features: vgraph-mcp/sqlcipher-vendored
           # macos-latest = Apple Silicon 러너 (arm64 네이티브, x86_64는 교차)
           - os: macos-latest
             target: aarch64-apple-darwin
@@ -86,8 +91,39 @@ jobs:
 
       - name: Build
         shell: bash
+        env:
+          FEATURES: ${{ matrix.features }}
         run: |
-          cargo build --release --locked --target ${{ matrix.target }} -p vgraph-cli -p vgraph-mcp
+          cargo build --release --locked --target ${{ matrix.target }} -p vgraph-cli -p vgraph-mcp ${FEATURES:+--features "$FEATURES"}
+
+      # 저장 암호화를 켠 리눅스 빌드는 --require-data-key 로 실제로 시작해야 한다.
+      # 이 기능이 꺼진 실행 파일은 "저장 암호화(sqlcipher 기능)를 켜고 빌드한" 문구로 시작을 거부한다.
+      # aarch64 는 실행할 수 없어 건너뛴다(빌드 성공만 확인). 토큰은 이 단계에서 만든 임시 값이며 비밀이 아니다.
+      - name: Start test with --require-data-key (native, encryption on)
+        if: matrix.features != '' && matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mcp=target/${{ matrix.target }}/release/vgraph-mcp
+          dir="$RUNNER_TEMP/vg-key"
+          mkdir -p "$dir"
+          printf 'ci-throwaway-cell-token' > "$dir/cell.token"
+          "$mcp" serve --root "$dir/data" --listen 127.0.0.1:0 --user ci-unit \
+            --token-file "$dir/cell.token" --require-data-key > "$dir/serve.log" 2>&1 &
+          pid=$!
+          started=0
+          for _ in $(seq 1 30); do
+            if grep -q 'vgraph-mcp 서버 시작' "$dir/serve.log"; then started=1; break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          cat "$dir/serve.log"
+          if [ "$started" != 1 ]; then
+            echo "::error::vgraph-mcp serve --require-data-key did not start on a sqlcipher-vendored build"
+            exit 1
+          fi
+          "$mcp" stop --root "$dir/data"
+          wait "$pid" || true
 
       # 교차 타깃은 실행할 수 없으므로 네이티브에서만 연막 테스트.
       # 자립성 검증: 임시 디렉터리에 그래프를 만들고 커밋까지 — 외부 서비스 0.
