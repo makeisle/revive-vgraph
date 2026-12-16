@@ -14,5 +14,11 @@ thiserror.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
 
+[features]
+# 벡터 색인 파일(<id>.vec.db) 암호화. 같은 SQLCipher 빌드를 쓴다(vgraph-store 의 `sqlcipher` 와 함께 켠다).
+sqlcipher = ["rusqlite/bundled-sqlcipher"]
+# OpenSSL 을 소스에서 함께 빌드해 정적으로 묶는다(시스템 libssl 불필요). 배포 빌드용.
+sqlcipher-vendored = ["sqlcipher", "rusqlite/bundled-sqlcipher-vendored-openssl"]
+
 [dev-dependencies]
 tempfile.workspace = true

@@ -21,6 +21,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use vgraph_core::canon::sha256;
 use vgraph_core::{Hash256, Uuid, Value};
+use vgraph_engine::engine::{open_encrypted_connection, DataKey, KeyCheck, KEY_REJECTED_MSG};
 use vgraph_engine::View;
 
 pub type VecResult<T> = Result<T, VecError>;
@@ -268,9 +269,110 @@ pub struct VecIndex {
     model: String,
 }
 
+/// 키를 건 연결의 쪽 캐시(KiB). 암호화한 쪽을 읽을 때마다 푸는 비용을 줄이려면 검색이 훑는 쪽이 캐시에 들어가야
+/// 한다(기본 2MiB는 384차원 5천 개를 못 담는다). 연결 하나당 최대치이며 실제로는 쓴 만큼만 잡힌다.
+const KEYED_PAGE_CACHE_KIB: u32 = 16 * 1024;
+
+/// 키를 건 벡터 색인의 열린 연결을 개수 상한으로 재사용하는 보관함(가장 오래 안 쓴 것부터 닫는다).
+///
+/// 왜 필요한가: 호출마다 색인을 새로 열면 매번 암호화한 쪽을 처음부터 다시 풀어야 해서 `similar`가 크게 느려진다.
+/// 평문 색인은 이 보관함을 쓰지 않는다(기존 동작 그대로). 키마다 따로 보관하지 않고 (그래프, 모델)로 찾되
+/// 꺼내려면 키 검증값이 같아야 한다 — 호출자는 그래프 소유자 검사를 **먼저** 하고 나서 부른다.
+///
+/// 잠금: 보관함 잠금은 찾기·넣기 동안만 쥐고, 색인 하나의 연결은 그 색인의 `Mutex`가 따로 지킨다
+/// (`Connection`은 `Send`지만 `Sync`가 아니라서). 그래서 서로 다른 그래프의 검색은 서로를 막지 않는다.
+/// 수명: 연결이 닫히기 전까지 키가 SQLCipher 안에 남는다 — 보관함 수명이 곧 키의 메모리 수명이다.
+pub struct VecCache {
+    max_open: usize,
+    entries: Mutex<Vec<CacheEntry>>,
+}
+
+struct CacheEntry {
+    graph: vgraph_core::GraphId,
+    model: String,
+    check: KeyCheck,
+    index: std::sync::Arc<VecIndex>,
+}
+
+impl VecCache {
+    /// `max_open`개까지만 열어 둔다. 메모리 최대치는 대략 `max_open × 16MiB`다.
+    /// 0이면 아무것도 붙들지 않는다(호출마다 새로 열고 끝나면 닫힘 — 캐시가 없던 때와 같은 동작, 비교 측정용).
+    pub fn new(max_open: usize) -> Self {
+        VecCache {
+            max_open,
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// 열린 색인을 돌려주거나 새로 연다. 같은 그래프가 다른 키로 열려 있으면 그 키가 아니라 거부한다.
+    pub fn get_or_open(
+        &self,
+        root: &Path,
+        graph: vgraph_core::GraphId,
+        model: &str,
+        key: &DataKey,
+    ) -> VecResult<std::sync::Arc<VecIndex>> {
+        if self.max_open == 0 {
+            return VecIndex::for_graph_keyed(root, graph, model, Some(key))
+                .map(std::sync::Arc::new);
+        }
+        let check = key.check();
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| VecError::Backend("cache poisoned".into()))?;
+        if let Some(pos) = entries
+            .iter()
+            .position(|e| e.graph == graph && e.model == model)
+        {
+            if entries[pos].check != check {
+                // 열려 있는 색인은 다른 키로 열렸다 — 그 키로 열린 연결을 넘겨주지 않는다.
+                return Err(VecError::Backend(KEY_REJECTED_MSG.into()));
+            }
+            let hit = entries.remove(pos);
+            let index = std::sync::Arc::clone(&hit.index);
+            entries.push(hit); // 가장 최근에 쓴 것을 끝으로
+            return Ok(index);
+        }
+        let index = std::sync::Arc::new(VecIndex::for_graph_keyed(root, graph, model, Some(key))?);
+        if entries.len() >= self.max_open {
+            entries.remove(0); // 가장 오래 안 쓴 것을 닫는다(쓰는 중이면 마지막 사용자가 놓을 때 닫힌다)
+        }
+        entries.push(CacheEntry {
+            graph,
+            model: model.to_string(),
+            check,
+            index: std::sync::Arc::clone(&index),
+        });
+        Ok(index)
+    }
+
+    /// 열린 색인 개수(시험·진단용).
+    pub fn open_count(&self) -> usize {
+        self.entries.lock().map(|e| e.len()).unwrap_or(0)
+    }
+}
+
 impl VecIndex {
     pub fn open(path: &Path, model: &str) -> VecResult<Self> {
-        let conn = Connection::open(path)?;
+        Self::init(Connection::open(path)?, model)
+    }
+
+    /// 키로 연다. `None`이면 `open`과 같다(평문). 키가 있으면 SQLCipher 로 암호화한 파일이고, 틀린 키·평문 파일·
+    /// 암호화가 꺼진 빌드는 거부한다(평문으로 조용히 저장하지 않는다). 거부된 열기는 새 파일을 남기지 않는다.
+    pub fn open_keyed(path: &Path, model: &str, key: Option<&DataKey>) -> VecResult<Self> {
+        let Some(key) = key else {
+            return Self::open(path, model);
+        };
+        let conn =
+            open_encrypted_connection(path, key).map_err(|e| VecError::Backend(e.to_string()))?;
+        // 읽는 쪽 연결의 쪽 캐시를 넉넉히 둔다 — 암호화한 쪽을 다시 풀어 읽는 비용이 검색 시간을 좌우한다.
+        // (메모리 상한은 `VecCache`가 열린 색인 개수로 건다.)
+        conn.execute_batch(&format!("PRAGMA cache_size = -{KEYED_PAGE_CACHE_KIB};"))?;
+        Self::init(conn, model)
+    }
+
+    fn init(conn: Connection, model: &str) -> VecResult<Self> {
         // v1 → v2 마이그레이션: 임베딩은 파생물 — drop-rebuild가 합법 (설계 §6-1 원칙)
         let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if ver < 2 {
@@ -287,6 +389,16 @@ impl VecIndex {
     /// 관례 경로: `<root>/<graph-id>.vec.db`.
     pub fn for_graph(root: &Path, graph: vgraph_core::GraphId, model: &str) -> VecResult<Self> {
         Self::open(&root.join(format!("{graph}.vec.db")), model)
+    }
+
+    /// `for_graph`의 키 버전.
+    pub fn for_graph_keyed(
+        root: &Path,
+        graph: vgraph_core::GraphId,
+        model: &str,
+        key: Option<&DataKey>,
+    ) -> VecResult<Self> {
+        Self::open_keyed(&root.join(format!("{graph}.vec.db")), model, key)
     }
 
     pub fn upsert_part(
@@ -436,7 +548,9 @@ impl VecIndex {
     pub fn search(&self, view: &View, query: &[f32], k: usize) -> VecResult<Vec<SimHit>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT uuid, node_hash, part, dim, vec FROM embeddings WHERE model=?1 ORDER BY uuid, part",
+            // 정렬(`ORDER BY`)을 SQL에 맡기지 않는다: 정렬기가 행마다 메모리를 할당하는데, 암호화 연결(메모리 보안 켬)에서는
+            // 그 할당이 비싸 유사 검색 한 번이 2배 넘게 느려졌다(완료 보고서 측정 절). 결과는 아래 규칙으로 행 순서와 무관하다.
+            "SELECT uuid, node_hash, part, dim, vec FROM embeddings WHERE model=?1",
         )?;
         let rows = stmt.query_map(params![self.model], |r| {
             Ok((
@@ -460,8 +574,9 @@ impl VecIndex {
                 continue;
             }
             let score = cosine(query, &from_blob(&blob));
+            // 같은 점수면 part 이름이 앞선 쪽이 이긴다 — 행 순서에 기대지 않는다(아래 쿼리는 정렬하지 않는다).
             match best.get(&node) {
-                Some((s, _)) if *s >= score => {}
+                Some((s, p)) if *s > score || (*s == score && p.as_str() <= part.as_str()) => {}
                 _ => {
                     best.insert(node, (score, part));
                 }

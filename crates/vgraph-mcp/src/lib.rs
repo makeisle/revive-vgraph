@@ -17,16 +17,23 @@ use vgraph_core::canon::{value_from_json, write_value};
 use vgraph_core::{
     diff, GraphAddr, GraphId, Hash256, IdGen, NodeSel, Props, SystemIdGen, Uuid, Value, WorkingId,
 };
-use vgraph_engine::engine::{valid_tenant_user, TenantContext};
+use vgraph_engine::engine::{valid_tenant_user, DataKey, TenantContext};
 use vgraph_engine::interchange::{self, InterchangeError, ProblemCode};
 use vgraph_engine::view::{FindHit, FindOptions, FindOptionsError, TextFilter};
 use vgraph_engine::{
     Choice, CommitOutcome, ConflictItem, ConflictReport, EditSession, EditStartError, Engine,
     EngineError, EngineOptions, EngineResult, FindQuery, FsProvider, MergeOpts, MergeOutcome,
-    Resolution, Schema, SchemaMode, Session, SideRef, View, WalkQuery,
+    Resolution, ResolveError, Schema, SchemaMode, Session, SideRef, View, WalkQuery,
 };
 use vgraph_vec::providers::embedder_from_spec;
-use vgraph_vec::{embed_pending, Chunker, EmbedSpec, Embedder, VecIndex};
+use vgraph_vec::{embed_pending, Chunker, EmbedSpec, Embedder, VecCache, VecIndex};
+
+/// 키를 요구하는 서버가 키 없는 요청에 돌려주는 문장. 그래프·사용자에 대한 어떤 정보도 담지 않는다.
+const KEY_REQUIRED_TEXT: &str =
+    "데이터 키가 필요합니다 — Bearer 인증과 함께 X-Vgraph-Data-Key 헤더를 보내세요";
+
+/// 키를 건 벡터 색인 연결을 열어 두는 최대 개수(최대 메모리는 대략 이 값 × 16MiB). 근거는 완료 보고서의 측정 절.
+const VEC_CACHE_MAX_OPEN: usize = 8;
 
 // ---- 명령줄 진입점(`vgraph-mcp` 바이너리가 쓰는 부분) ----
 // 바이너리의 본체가 이 라이브러리로 옮겨 왔다. 상주 서버 하위 명령 모듈(`serve`·`service`·`tokens`)도 함께 온다.
@@ -141,14 +148,30 @@ pub struct McpServer {
     uploads: Mutex<Uploads>,
     /// 공용A(`serve --multi-tenant`) 모드. 꺼짐이 기본이며, 꺼져 있으면 동작이 이전과 같다.
     multi_tenant: bool,
+    /// `serve --require-data-key`: 데이터 키 없는 요청은 그래프를 열지 않고 거부한다. 꺼짐이 기본.
+    require_data_key: bool,
+    /// 키를 건 벡터 색인의 열린 연결(평문 색인은 쓰지 않는다).
+    vec_cache: VecCache,
 }
 
 /// 요청 하나가 따르는 신원 — 사용자와 (선택) 이름 있는 작업 공간.
 /// 작업 공간 이름은 만들 때 한 번 검증하므로, 가진 값은 항상 유효하다.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Identity {
     user: String,
     workspace: Option<String>,
+    /// 이 요청의 고객별 데이터 키(`X-Vgraph-Data-Key`). `Debug`에는 값을 싣지 않는다.
+    data_key: Option<DataKey>,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity")
+            .field("user", &self.user)
+            .field("workspace", &self.workspace)
+            .field("data_key", &self.data_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// 작업 공간 이름 규칙: 영문·숫자·-·_ (비어 있으면 안 됨).
@@ -171,7 +194,15 @@ impl Identity {
         Ok(Identity {
             user: user.into(),
             workspace,
+            data_key: None,
         })
+    }
+
+    /// 이 요청의 데이터 키를 붙인다.
+    #[must_use]
+    pub fn with_data_key(mut self, key: DataKey) -> Self {
+        self.data_key = Some(key);
+        self
     }
 
     pub fn user(&self) -> &str {
@@ -375,6 +406,7 @@ fn default_identity(cfg: &McpConfig) -> Identity {
     Identity {
         user: cfg.user.clone(), // cfg는 서버가 계속 소유(root·embed 사용)하므로 사용자 이름만 복제
         workspace: None,
+        data_key: None,
     }
 }
 
@@ -406,6 +438,8 @@ impl McpServer {
             path_policy: PathPolicy::default(),
             uploads: Mutex::new(Uploads::new(UploadLimits::default())),
             multi_tenant: false,
+            require_data_key: false,
+            vec_cache: VecCache::new(VEC_CACHE_MAX_OPEN),
         })
     }
 
@@ -421,6 +455,8 @@ impl McpServer {
             path_policy: PathPolicy::default(),
             uploads: Mutex::new(Uploads::new(UploadLimits::default())),
             multi_tenant: false,
+            require_data_key: false,
+            vec_cache: VecCache::new(VEC_CACHE_MAX_OPEN),
         }
     }
 
@@ -428,6 +464,20 @@ impl McpServer {
     #[must_use]
     pub fn with_multi_tenant(mut self) -> Self {
         self.multi_tenant = true;
+        self
+    }
+
+    /// 키를 건 벡터 색인 연결을 열어 둘 최대 개수를 정한다(기본 8). 0이면 호출마다 새로 연다(캐시 없음).
+    #[must_use]
+    pub fn with_vec_cache_limit(mut self, max_open: usize) -> Self {
+        self.vec_cache = VecCache::new(max_open);
+        self
+    }
+
+    /// 데이터 키를 필수로 요구한다(`serve --require-data-key`). 껐을 때(기본)의 동작은 바뀌지 않는다.
+    #[must_use]
+    pub fn with_require_data_key(mut self) -> Self {
+        self.require_data_key = true;
         self
     }
 
@@ -484,16 +534,53 @@ impl McpServer {
 
     // ---------- 도구 디스패치 ----------
 
+    /// 요청의 신원과 (있으면) 데이터 키로 세션을 만든다. 키는 이 세션이 그래프를 여는 모든 길에 쓰인다.
     fn sess(&self, id: &Identity) -> Session {
         if self.multi_tenant {
-            self.engine.tenant_session(&TenantContext::new(id.user()))
+            let mut tenant = TenantContext::new(id.user());
+            if let Some(key) = &id.data_key {
+                tenant = tenant.with_data_key(key.clone()); // DataKey 복제 = 지워지는 사본(Zeroizing)
+            }
+            self.engine.tenant_session(&tenant)
         } else {
-            self.engine.session(id.user())
+            let s = self.engine.session(id.user());
+            match &id.data_key {
+                Some(key) => s.with_data_key(key.clone()), // 위와 같다
+                None => s,
+            }
+        }
+    }
+
+    /// 벡터 색인을 연다(그래프 소유자·키 검사는 `view_of`가 이미 마쳤다). 키가 있으면 암호화한 색인을
+    /// 열린 연결 보관함에서 재사용하고, 없으면 이전처럼 호출마다 평문 색인을 연다. 키 없이 평문 경로로 가는
+    /// 길은 `--require-data-key`에서 닫혀 있다.
+    fn vec_index(
+        &self,
+        id: &Identity,
+        graph: vgraph_core::GraphId,
+        model: &str,
+    ) -> Result<Arc<VecIndex>, String> {
+        match &id.data_key {
+            Some(key) => self
+                .vec_cache
+                .get_or_open(&self.cfg.root, graph, model, key)
+                .map_err(|e| e.to_string()),
+            None if self.require_data_key => Err(KEY_REQUIRED_TEXT.into()),
+            None => VecIndex::for_graph(&self.cfg.root, graph, model)
+                .map(Arc::new)
+                .map_err(|e| e.to_string()),
         }
     }
 
     /// `path` 인자를 실제 경로로 푼다. 공용A에서는 서버 경로를 받지 않는다 — 데이터 폴더·교환 폴더 모두.
+    /// `--require-data-key`에서도 받지 않는다: 서버 디스크에 내보낸 파일은 고객 키로 암호화되지 않은 평문이다.
     fn resolve_path(&self, raw: &str) -> Result<PathBuf, String> {
+        if self.require_data_key {
+            return Err(
+                "데이터 키를 요구하는 서버에서는 서버 경로(path)로 내보내거나 가져올 수 없습니다 — document로 주고받으세요"
+                    .into(),
+            );
+        }
         if self.multi_tenant {
             return Err(
                 "이 서버에서는 서버 경로(path)로 내보내거나 가져올 수 없습니다 — document로 주고받으세요"
@@ -517,6 +604,11 @@ impl McpServer {
     fn call_tool(&self, id: &Identity, name: &str, a: &J) -> Result<J, String> {
         if self.multi_tenant {
             self.tenant_gate(id, name)?;
+        }
+        // 키를 요구하는 서버: 키 없는 요청은 그래프 이름을 보기도 전에 같은 문장으로 거부한다
+        // (그래프가 있든 없든 남의 것이든 문장이 같다 — 존재 여부가 새지 않는다).
+        if self.require_data_key && id.data_key.is_none() {
+            return Err(KEY_REQUIRED_TEXT.into());
         }
         match name {
             "vgraph_list" => self.t_list(id),
@@ -648,8 +740,7 @@ impl McpServer {
                     .ok_or("임베더 미설정 — 서버를 --embedder toy|openai:<model>|ollama:<model> 로 실행하세요")?;
                 let query = s(a, "query")?;
                 let k = a.get("k").and_then(|k| k.as_u64()).unwrap_or(5) as usize;
-                let idx = VecIndex::for_graph(&self.cfg.root, v.graph(), &embedder.model_id())
-                    .map_err(|e| e.to_string())?;
+                let idx = self.vec_index(id, v.graph(), &embedder.model_id())?;
                 let pending = idx
                     .pending(&v, &self.cfg.embed)
                     .map_err(|e| e.to_string())?
@@ -1059,8 +1150,7 @@ impl McpServer {
         )?;
         let sess = self.sess(id);
         let (_, v) = self.view_of(&sess, s(a, "graph")?)?;
-        let idx = VecIndex::for_graph(&self.cfg.root, v.graph(), &embedder.model_id())
-            .map_err(|e| e.to_string())?;
+        let idx = self.vec_index(id, v.graph(), &embedder.model_id())?;
         let n = embed_pending(&idx, &v, embedder.as_ref(), &self.cfg.embed)
             .map_err(|e| e.to_string())?;
         Ok(json!({ "embedded": n, "model": embedder.model_id(), "epoch": v.epoch().to_string() }))
@@ -1203,9 +1293,11 @@ fn resume_error_kind(e: &EngineError) -> Option<&'static str> {
     match e {
         EngineError::Corrupt(_) => Some("corrupt"),
         EngineError::State(_) => Some("state"),
+        // 키가 없거나 틀린 것은 작업본의 결함이 아니다 — 맞는 키로 다시 오면 되살아나므로 격리하지 않는다.
+        EngineError::Resolve(ResolveError::DataKeyRequired | ResolveError::DataKeyRejected) => None,
         EngineError::Resolve(_) => Some("resolve"),
         EngineError::Store(_) | EngineError::BranchExists | EngineError::BadBranchName(_) => None,
-        EngineError::Link(_) | EngineError::UnknownWorking => None,
+        EngineError::Link(_) | EngineError::UnknownWorking | EngineError::Unsupported(_) => None,
     }
 }
 

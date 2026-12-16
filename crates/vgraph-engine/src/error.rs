@@ -14,6 +14,12 @@ pub enum ResolveError {
     UnknownCommit,
     #[error("no permission")]
     NoPermission,
+    /// 이 그래프(또는 이 서버)는 데이터 키가 있어야 열린다 — 키가 없다. 소유자 검사를 통과한 뒤에만 나온다.
+    #[error("data key required")]
+    DataKeyRequired,
+    /// 준 데이터 키가 이 그래프의 키와 다르다. 소유자 검사를 통과한 뒤에만 나온다. 키·검증값을 담지 않는다.
+    #[error("data key rejected")]
+    DataKeyRejected,
     #[error("bad address: {0}")]
     BadAddr(String),
     /// 레지스트리에 같은 (ns,slug)가 둘 이상 — 주소 문법 오류가 아니라 저장소 상태 문제.
@@ -41,6 +47,9 @@ pub enum EngineError {
     UnknownWorking,
     #[error("corrupt store: {0}")]
     Corrupt(String),
+    /// 이 빌드가 할 수 없는 일(예: 저장 암호화가 꺼진 빌드에서 데이터 키 사용). 저장소 손상이 아니다.
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 pub type EngineResult<T> = Result<T, EngineError>;
