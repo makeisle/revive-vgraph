@@ -17,6 +17,7 @@ use vgraph_core::canon::{value_from_json, write_value};
 use vgraph_core::{
     diff, GraphAddr, GraphId, Hash256, IdGen, NodeSel, Props, SystemIdGen, Uuid, Value, WorkingId,
 };
+use vgraph_engine::engine::{valid_tenant_user, TenantContext};
 use vgraph_engine::interchange::{self, InterchangeError, ProblemCode};
 use vgraph_engine::view::{FindHit, FindOptions, FindOptionsError, TextFilter};
 use vgraph_engine::{
@@ -138,6 +139,8 @@ pub struct McpServer {
     /// 나눠 올리는 중인 가져오기 문서 — 서버 프로세스 메모리에만 둔다(디스크 흔적 없음).
     /// 락은 짧은 동기 구간에서만 잡고 `.await`를 넘기지 않으며, 가져오기 실행 중에는 쥐지 않는다.
     uploads: Mutex<Uploads>,
+    /// 공용A(`serve --multi-tenant`) 모드. 꺼짐이 기본이며, 꺼져 있으면 동작이 이전과 같다.
+    multi_tenant: bool,
 }
 
 /// 요청 하나가 따르는 신원 — 사용자와 (선택) 이름 있는 작업 공간.
@@ -402,6 +405,7 @@ impl McpServer {
             identity,
             path_policy: PathPolicy::default(),
             uploads: Mutex::new(Uploads::new(UploadLimits::default())),
+            multi_tenant: false,
         })
     }
 
@@ -416,7 +420,15 @@ impl McpServer {
             identity,
             path_policy: PathPolicy::default(),
             uploads: Mutex::new(Uploads::new(UploadLimits::default())),
+            multi_tenant: false,
         }
+    }
+
+    /// 공용A 모드를 켠다(`serve --multi-tenant`). 껐을 때(기본)의 동작은 바뀌지 않는다.
+    #[must_use]
+    pub fn with_multi_tenant(mut self) -> Self {
+        self.multi_tenant = true;
+        self
     }
 
     /// 내보내기·가져오기 `path`의 허용 범위를 정한다. 원격 `serve`가 교환 폴더로 가둘 때 쓴다.
@@ -473,10 +485,39 @@ impl McpServer {
     // ---------- 도구 디스패치 ----------
 
     fn sess(&self, id: &Identity) -> Session {
-        self.engine.session(id.user())
+        if self.multi_tenant {
+            self.engine.tenant_session(&TenantContext::new(id.user()))
+        } else {
+            self.engine.session(id.user())
+        }
+    }
+
+    /// `path` 인자를 실제 경로로 푼다. 공용A에서는 서버 경로를 받지 않는다 — 데이터 폴더·교환 폴더 모두.
+    fn resolve_path(&self, raw: &str) -> Result<PathBuf, String> {
+        if self.multi_tenant {
+            return Err(
+                "이 서버에서는 서버 경로(path)로 내보내거나 가져올 수 없습니다 — document로 주고받으세요"
+                    .into(),
+            );
+        }
+        self.path_policy.resolve(raw)
+    }
+
+    /// 공용A의 정문 검사 — 도구 실행 전에 사용자 이름과 허용 도구를 본다.
+    fn tenant_gate(&self, id: &Identity, name: &str) -> Result<(), String> {
+        if !valid_tenant_user(id.user()) {
+            return Err("사용자 이름이 올바르지 않습니다".into());
+        }
+        if name == "vgraph_admin" {
+            return Err("이 서버에서는 vgraph_admin을 쓸 수 없습니다".into());
+        }
+        Ok(())
     }
 
     fn call_tool(&self, id: &Identity, name: &str, a: &J) -> Result<J, String> {
+        if self.multi_tenant {
+            self.tenant_gate(id, name)?;
+        }
         match name {
             "vgraph_list" => self.t_list(id),
             "vgraph_create" => self.t_create(id, a),
@@ -1880,7 +1921,7 @@ impl McpServer {
         }
         // 쓸 곳을 먼저 검사한다 — 거부될 요청이 그래프를 읽느라 시간을 쓰지 않게.
         let target = match opt_str(a, "path")? {
-            Some(path) => Some((path, self.path_policy.resolve(path)?)),
+            Some(path) => Some((path, self.resolve_path(path)?)),
             None => None,
         };
         let sess = self.sess(id);
@@ -1987,7 +2028,7 @@ impl McpServer {
             }
             (Some(_), None) => return Err("document는 객체 또는 JSON 문자열이어야 합니다".into()),
             (None, Some(path)) => {
-                let real = self.path_policy.resolve(path)?;
+                let real = self.resolve_path(path)?;
                 interchange::read_document(&real).map_err(interchange_err)?
             }
             _ => return Err("document와 path 중 정확히 하나를 주세요".into()),
@@ -2040,6 +2081,10 @@ impl McpServer {
                     return Err(format!("upload=begin에는 {k}를 줄 수 없습니다"));
                 }
                 let plan = ImportPlan::from_args(a)?;
+                if self.multi_tenant {
+                    // 공용A: 내 이름 공간의 그래프가 아니면 업로드 자리를 내주지 않는다(없는 그래프와 같은 문구).
+                    target_of(&self.sess(id), graph)?;
+                }
                 let mut up = self.uploads.lock().unwrap_or_else(PoisonError::into_inner);
                 let upload_id = up.begin(now, id, plan)?;
                 Ok(json!({

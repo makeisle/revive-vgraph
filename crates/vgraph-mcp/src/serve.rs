@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use vgraph_engine::engine::valid_tenant_user;
 use vgraph_mcp::{Identity, McpServer, PathPolicy};
 
 use crate::{build_server, service, tokens, CommonArgs, DEFAULT_ROOT};
@@ -145,6 +146,11 @@ pub struct ServeSettings {
     /// 데이터 폴더 자신이나 그 상위 폴더는 쓸 수 없다
     #[arg(long, value_name = "폴더")]
     exchange_dir: Option<PathBuf>,
+    /// 공용A 모드: 허브(칸 토큰 보유자)가 보낸 X-Vgraph-User를 사용자로 쓰고, 사용자는 자기 이름 공간
+    /// t-{사용자} 의 그래프만 다룬다. vgraph_admin·서버 경로(path) 내보내기/가져오기는 거부한다.
+    /// 칸 토큰(--token·--token-file·--tokens)이 필요하다
+    #[arg(long)]
+    multi_tenant: bool,
 }
 
 /// `ServeSettings::validate`가 확인을 마치고 넘기는 값. 토큰 값·TLS 설정(개인키 포함)이 있어 `Debug`를 파생하지 않는다.
@@ -256,6 +262,14 @@ impl ServeSettings {
             );
         }
         check_allow_origins(&self.allow_origin)?;
+        // 공용A는 사용자를 헤더로 정하므로, 그 헤더를 믿어도 되는 호출자(칸 토큰 보유자)만 들어오게 해야 한다.
+        anyhow::ensure!(
+            !self.multi_tenant
+                || self.token.is_some()
+                || self.token_file.is_some()
+                || self.tokens.is_some(),
+            "--multi-tenant 에는 칸 토큰(--token·--token-file·--tokens 중 하나)이 필요합니다 — 토큰 없이는 누구나 X-Vgraph-User 로 다른 사용자를 자칭할 수 있습니다"
+        );
         let token = self.resolve_token()?;
         let tls = match (&self.tls_cert, &self.tls_key) {
             (Some(cert), Some(key)) => Some(TlsConfig::from_pem_files(cert, key)?),
@@ -337,6 +351,10 @@ impl ServeSettings {
         }
         if self.behind_proxy {
             v.push("--behind-proxy".to_string());
+        }
+        // 분리 기동·서비스 재기동이 격리 없는 서버로 되살아나지 않게 반드시 싣는다.
+        if self.multi_tenant {
+            v.push("--multi-tenant".to_string());
         }
         for origin in &self.allow_origin {
             v.extend(["--allow-origin".to_string(), origin.clone()]);
@@ -546,8 +564,13 @@ fn serve(args: ServeArgs) -> anyhow::Result<()> {
     remove_if_present(&paths.stop)?;
 
     let path_policy = settings.exchange_policy()?;
-    let server = Arc::new(build_server(settings.common)?.with_path_policy(path_policy));
-    let router = Arc::new(Router::new(Arc::clone(&server), default_user));
+    let multi_tenant = settings.multi_tenant;
+    let mut server = build_server(settings.common)?.with_path_policy(path_policy);
+    if multi_tenant {
+        server = server.with_multi_tenant();
+    }
+    let server = Arc::new(server);
+    let router = Arc::new(Router::new(Arc::clone(&server), default_user, multi_tenant));
     let mut opts = HttpOptions::new(listen)
         .forward_header(USER_HEADER)
         .forward_header(WORKSPACE_HEADER);
@@ -837,13 +860,16 @@ struct Router {
     /// 작업 공간 헤더가 없는 MCP 세션에 서버가 붙인 이름 (세션 ID -> `s-<ULID>`).
     /// 세션이 DELETE로 끝나면 `forget`이 지운다.
     auto_workspaces: Mutex<HashMap<String, String>>,
+    /// 공용A: 사용자는 오직 `X-Vgraph-User` 헤더다(토큰의 이름·서버 기본 사용자는 쓰지 않는다).
+    multi_tenant: bool,
 }
 
 impl Router {
-    fn new(server: Arc<McpServer>, default_user: String) -> Self {
+    fn new(server: Arc<McpServer>, default_user: String, multi_tenant: bool) -> Self {
         Router {
             server,
             default_user,
+            multi_tenant,
             auto_workspaces: Mutex::new(HashMap::new()),
         }
     }
@@ -872,14 +898,29 @@ impl Router {
     }
 
     fn identity(&self, msg: &Value, ctx: &RequestContext) -> anyhow::Result<Identity> {
-        // 인증된 주체(토큰의 사용자)가 있으면 그것이 사용자다 — 자기 신고 헤더는 보지 않는다.
-        let user = match ctx.principal.as_deref() {
-            Some(authenticated) => authenticated,
-            None => ctx
+        let user = if self.multi_tenant {
+            // 공용A: 칸 토큰으로 인증된 호출자(허브)가 보낸 헤더만이 사용자다. 토큰의 이름과 서버 기본 사용자는
+            // 쓰지 않고, 헤더가 없거나 규칙에 맞지 않으면 거부한다(인증 자체는 서버 기동이 토큰을 강제한다).
+            let user = ctx
                 .header(USER_HEADER)
                 .map(str::trim)
                 .filter(|u| !u.is_empty())
-                .unwrap_or(&self.default_user),
+                .ok_or_else(|| anyhow::anyhow!("{USER_HEADER} 헤더가 필요합니다"))?;
+            anyhow::ensure!(
+                valid_tenant_user(user),
+                "{USER_HEADER} 값이 올바르지 않습니다 (영소문자·숫자·-·_, 128자 이하)"
+            );
+            user
+        } else {
+            // 인증된 주체(토큰의 사용자)가 있으면 그것이 사용자다 — 자기 신고 헤더는 보지 않는다.
+            match ctx.principal.as_deref() {
+                Some(authenticated) => authenticated,
+                None => ctx
+                    .header(USER_HEADER)
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or(&self.default_user),
+            }
         };
         if let Some(name) = ctx.header(WORKSPACE_HEADER) {
             return Identity::new(user, Some(name.trim().to_string()));
@@ -998,4 +1039,113 @@ fn force_kill(pid: u32) -> anyhow::Result<()> {
         "프로세스를 강제 종료하지 못했습니다(PID {pid}): {status}"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tenant_tests {
+    use super::*;
+    use clap::Parser;
+    use tempfile::TempDir;
+    use vgraph_mcp::McpConfig;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        settings: ServeSettings,
+    }
+
+    fn router(multi_tenant: bool) -> (Router, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let server = McpServer::new(McpConfig {
+            root: dir.path().to_path_buf(),
+            user: "local".into(),
+            embedder: None,
+            embed: Default::default(),
+        })
+        .unwrap();
+        (
+            Router::new(Arc::new(server), "local".into(), multi_tenant),
+            dir,
+        )
+    }
+
+    fn ctx(principal: Option<&str>, user_header: Option<&str>) -> RequestContext {
+        RequestContext {
+            session_id: None,
+            headers: user_header
+                .map(|v| vec![(USER_HEADER.to_ascii_lowercase(), v.to_string())])
+                .unwrap_or_default(),
+            principal: principal.map(String::from),
+        }
+    }
+
+    fn user_of(r: &Router, c: &RequestContext) -> anyhow::Result<String> {
+        r.identity(&json!({"method": "tools/call"}), c)
+            .map(|i| i.user().to_string())
+    }
+
+    #[test]
+    fn tenant_user_comes_from_header_even_when_token_has_a_principal() {
+        let (r, _d) = router(true);
+        assert_eq!(
+            user_of(&r, &ctx(Some("cell"), Some(" bob "))).unwrap(),
+            "bob"
+        );
+    }
+
+    #[test]
+    fn tenant_without_header_is_rejected_and_never_falls_back_to_default_user() {
+        let (r, _d) = router(true);
+        assert!(user_of(&r, &ctx(Some("cell"), None)).is_err());
+        assert!(user_of(&r, &ctx(None, None)).is_err());
+        assert!(user_of(&r, &ctx(Some("cell"), Some("   "))).is_err());
+    }
+
+    #[test]
+    fn tenant_rejects_malformed_user_names() {
+        let (r, _d) = router(true);
+        let long = "a".repeat(129);
+        for bad in ["Abc", "a/b", "a b", "a.b", "é", "t-bob/x", long.as_str()] {
+            assert!(
+                user_of(&r, &ctx(Some("cell"), Some(bad))).is_err(),
+                "{bad:?}가 통과함"
+            );
+        }
+        assert!(user_of(&r, &ctx(Some("cell"), Some("0b1c-2d_3"))).is_ok());
+    }
+
+    #[test]
+    fn non_tenant_keeps_principal_priority_and_default_user() {
+        let (r, _d) = router(false);
+        assert_eq!(
+            user_of(&r, &ctx(Some("alice"), Some("bob"))).unwrap(),
+            "alice"
+        );
+        assert_eq!(user_of(&r, &ctx(None, None)).unwrap(), "local");
+        assert_eq!(user_of(&r, &ctx(None, Some("Bob.X"))).unwrap(), "Bob.X");
+    }
+
+    #[test]
+    fn multi_tenant_flag_survives_detach_and_service_restart_args() {
+        let on = Wrapper::try_parse_from(["x", "--multi-tenant", "--token", "t"]).unwrap();
+        assert!(on
+            .settings
+            .to_args()
+            .unwrap()
+            .contains(&"--multi-tenant".to_string()));
+        let off = Wrapper::try_parse_from(["x"]).unwrap();
+        assert!(!off
+            .settings
+            .to_args()
+            .unwrap()
+            .contains(&"--multi-tenant".to_string()));
+    }
+
+    #[test]
+    fn multi_tenant_without_any_cell_token_fails_validation() {
+        let w = Wrapper::try_parse_from(["x", "--multi-tenant"]).unwrap();
+        assert!(w.settings.validate().is_err());
+        let w = Wrapper::try_parse_from(["x", "--multi-tenant", "--token", "t"]).unwrap();
+        assert!(w.settings.validate().is_ok());
+    }
 }
