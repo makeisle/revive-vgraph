@@ -12,6 +12,19 @@ smol_str.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 rusqlite.workspace = true
+# 저장 암호화: 키 파싱(base64)·메모리 지우기(zeroize)·상수시간 비교(subtle)·키 검증값(sha2)
+base64.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
+sha2.workspace = true
+
+[features]
+# 고객별 데이터 키 저장 암호화(SQLCipher). 기본은 꺼짐 — 꺼진 빌드는 이전과 같은 평문 SQLite이고,
+# 이 빌드에서 키를 주면 평문으로 저장하지 않고 열기를 거부한다.
+# 시스템 OpenSSL(OPENSSL_DIR 등)에 연결한다. 개발 PC·시험용.
+sqlcipher = ["rusqlite/bundled-sqlcipher"]
+# OpenSSL 을 소스로 함께 빌드해 정적 연결한다(perl·make 필요). 허브 배포(리눅스) 빌드용.
+sqlcipher-vendored = ["sqlcipher", "rusqlite/bundled-sqlcipher-vendored-openssl"]
 
 [dev-dependencies]
 tempfile.workspace = true

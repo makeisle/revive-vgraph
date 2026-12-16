@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use vgraph_engine::engine::valid_tenant_user;
+use vgraph_engine::engine::{valid_tenant_user, DataKey, ENCRYPTION_AVAILABLE};
 use vgraph_mcp::{Identity, McpServer, PathPolicy};
 
 use crate::{build_server, service, tokens, CommonArgs, DEFAULT_ROOT};
@@ -32,6 +32,8 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:7437";
 pub const USER_HEADER: &str = "X-Vgraph-User";
 /// 클라이언트가 접속별 작업 공간을 알리는 요청 헤더.
 pub const WORKSPACE_HEADER: &str = "X-Vgraph-Workspace";
+/// 고객별 데이터 키(base64 32바이트)를 알리는 요청 헤더. Bearer 인증된 요청에서만 받는다.
+pub const DATA_KEY_HEADER: &str = "X-Vgraph-Data-Key";
 
 const LOCK_FILE: &str = "server.lock";
 const INFO_FILE: &str = "server.info";
@@ -151,6 +153,12 @@ pub struct ServeSettings {
     /// 칸 토큰(--token·--token-file·--tokens)이 필요하다
     #[arg(long)]
     multi_tenant: bool,
+    /// 고객별 데이터 키(X-Vgraph-Data-Key, base64 32바이트)를 필수로 요구한다. 헤더가 없거나 틀린 요청은
+    /// 그래프를 열지 않고 거부한다(평문으로 조용히 저장되는 길을 없앤다). --multi-tenant 와 따로 쓴다 —
+    /// 조직 하나 전용 프로세스는 --require-data-key --user {조직} 으로 띄운다.
+    /// 칸 토큰이 필요하고, 저장 암호화(sqlcipher)를 켜고 빌드한 실행 파일에서만 시작한다
+    #[arg(long)]
+    require_data_key: bool,
 }
 
 /// `ServeSettings::validate`가 확인을 마치고 넘기는 값. 토큰 값·TLS 설정(개인키 포함)이 있어 `Debug`를 파생하지 않는다.
@@ -270,6 +278,18 @@ impl ServeSettings {
                 || self.tokens.is_some(),
             "--multi-tenant 에는 칸 토큰(--token·--token-file·--tokens 중 하나)이 필요합니다 — 토큰 없이는 누구나 X-Vgraph-User 로 다른 사용자를 자칭할 수 있습니다"
         );
+        if self.require_data_key {
+            // 저장 암호화를 못 하는 실행 파일이 "키를 요구하는 서버"로 떠서 평문으로 저장하는 일을 막는다.
+            anyhow::ensure!(
+                ENCRYPTION_AVAILABLE,
+                "--require-data-key 는 저장 암호화(sqlcipher 기능)를 켜고 빌드한 실행 파일에서만 쓸 수 있습니다 — 이 실행 파일은 그 기능이 꺼져 있습니다"
+            );
+            // 키 헤더는 인증된 호출자(칸 토큰 보유자)가 보낸 것일 때만 믿는다.
+            anyhow::ensure!(
+                self.token.is_some() || self.token_file.is_some() || self.tokens.is_some(),
+                "--require-data-key 에는 칸 토큰(--token·--token-file·--tokens 중 하나)이 필요합니다 — 토큰 없이는 누구나 키 헤더를 보낼 수 있습니다"
+            );
+        }
         let token = self.resolve_token()?;
         let tls = match (&self.tls_cert, &self.tls_key) {
             (Some(cert), Some(key)) => Some(TlsConfig::from_pem_files(cert, key)?),
@@ -355,6 +375,10 @@ impl ServeSettings {
         // 분리 기동·서비스 재기동이 격리 없는 서버로 되살아나지 않게 반드시 싣는다.
         if self.multi_tenant {
             v.push("--multi-tenant".to_string());
+        }
+        // 키를 요구하는 서버도 같다: 빠지면 되살아난 서버가 키 없이 평문으로 저장한다.
+        if self.require_data_key {
+            v.push("--require-data-key".to_string());
         }
         for origin in &self.allow_origin {
             v.extend(["--allow-origin".to_string(), origin.clone()]);
@@ -565,15 +589,23 @@ fn serve(args: ServeArgs) -> anyhow::Result<()> {
 
     let path_policy = settings.exchange_policy()?;
     let multi_tenant = settings.multi_tenant;
+    let require_data_key = settings.require_data_key;
     let mut server = build_server(settings.common)?.with_path_policy(path_policy);
     if multi_tenant {
         server = server.with_multi_tenant();
     }
+    if require_data_key {
+        server = server.with_require_data_key();
+    }
     let server = Arc::new(server);
-    let router = Arc::new(Router::new(Arc::clone(&server), default_user, multi_tenant));
+    let router = Arc::new(
+        Router::new(Arc::clone(&server), default_user, multi_tenant)
+            .with_data_key_policy(token.is_some() || verifier.is_some(), require_data_key),
+    );
     let mut opts = HttpOptions::new(listen)
         .forward_header(USER_HEADER)
-        .forward_header(WORKSPACE_HEADER);
+        .forward_header(WORKSPACE_HEADER)
+        .forward_header(DATA_KEY_HEADER);
     if let Some(t) = token {
         opts = opts.token(t);
     }
@@ -862,6 +894,11 @@ struct Router {
     auto_workspaces: Mutex<HashMap<String, String>>,
     /// 공용A: 사용자는 오직 `X-Vgraph-User` 헤더다(토큰의 이름·서버 기본 사용자는 쓰지 않는다).
     multi_tenant: bool,
+    /// 서버가 토큰(칸 토큰·사용자별 토큰)으로 인증을 강제하는가. 이 서버에서 도착한 요청은 모두 Bearer를 통과했다.
+    /// 아니면 키 헤더를 믿을 근거가 없어 헤더 자체를 거부한다.
+    authenticated: bool,
+    /// `--require-data-key`: 키 헤더가 없는 요청은 세션을 만들기 전에 거부한다.
+    require_data_key: bool,
 }
 
 impl Router {
@@ -871,7 +908,39 @@ impl Router {
             default_user,
             multi_tenant,
             auto_workspaces: Mutex::new(HashMap::new()),
+            authenticated: false,
+            require_data_key: false,
         }
+    }
+
+    #[must_use]
+    fn with_data_key_policy(mut self, authenticated: bool, require_data_key: bool) -> Self {
+        self.authenticated = authenticated;
+        self.require_data_key = require_data_key;
+        self
+    }
+
+    /// 키 헤더를 읽는 즉시 `DataKey`로 파싱한다(원문을 오래 쥐지 않는다). 오류 문구에 헤더 값을 싣지 않는다.
+    fn data_key(&self, ctx: &RequestContext) -> anyhow::Result<Option<DataKey>> {
+        let Some(raw) = ctx.header(DATA_KEY_HEADER) else {
+            anyhow::ensure!(
+                !self.require_data_key,
+                "{DATA_KEY_HEADER} 헤더가 필요합니다 (이 서버는 고객별 데이터 키를 요구합니다)"
+            );
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            self.authenticated,
+            "{DATA_KEY_HEADER} 는 Bearer 인증된 요청에서만 받습니다"
+        );
+        anyhow::ensure!(
+            ENCRYPTION_AVAILABLE,
+            "이 실행 파일은 저장 암호화(sqlcipher)를 지원하지 않아 {DATA_KEY_HEADER} 를 받을 수 없습니다"
+        );
+        let key = DataKey::from_base64(raw).map_err(|_| {
+            anyhow::anyhow!("{DATA_KEY_HEADER} 값이 올바르지 않습니다 (표준 base64, 32바이트)")
+        })?;
+        Ok(Some(key))
     }
 
     // 가드는 이 파일의 동기 함수 안에서만 쓰고 .await 너머로 넘기지 않는다.
@@ -898,6 +967,15 @@ impl Router {
     }
 
     fn identity(&self, msg: &Value, ctx: &RequestContext) -> anyhow::Result<Identity> {
+        let key = self.data_key(ctx)?;
+        let id = self.identity_without_key(msg, ctx)?;
+        Ok(match key {
+            Some(key) => id.with_data_key(key),
+            None => id,
+        })
+    }
+
+    fn identity_without_key(&self, msg: &Value, ctx: &RequestContext) -> anyhow::Result<Identity> {
         let user = if self.multi_tenant {
             // 공용A: 칸 토큰으로 인증된 호출자(허브)가 보낸 헤더만이 사용자다. 토큰의 이름과 서버 기본 사용자는
             // 쓰지 않고, 헤더가 없거나 규칙에 맞지 않으면 거부한다(인증 자체는 서버 기동이 토큰을 강제한다).
@@ -1139,6 +1217,43 @@ mod tenant_tests {
             .to_args()
             .unwrap()
             .contains(&"--multi-tenant".to_string()));
+    }
+
+    /// `--detach`·`service install` 재기동은 `to_args`로 다시 띄운다 — 플래그가 빠지면 분리 기동한 서버가
+    /// 키 없이 평문으로 저장하는 서버가 된다.
+    #[test]
+    fn require_data_key_flag_survives_detach_and_service_restart_args() {
+        let on = Wrapper::try_parse_from(["x", "--require-data-key", "--token", "t"]).unwrap();
+        assert!(on
+            .settings
+            .to_args()
+            .unwrap()
+            .contains(&"--require-data-key".to_string()));
+        let off = Wrapper::try_parse_from(["x"]).unwrap();
+        assert!(!off
+            .settings
+            .to_args()
+            .unwrap()
+            .contains(&"--require-data-key".to_string()));
+        // 두 플래그는 서로 독립이다 — 하나만 켜도 다른 하나가 따라 켜지지 않는다.
+        let only_tenant = Wrapper::try_parse_from(["x", "--multi-tenant", "--token", "t"]).unwrap();
+        assert!(!only_tenant
+            .settings
+            .to_args()
+            .unwrap()
+            .contains(&"--require-data-key".to_string()));
+    }
+
+    /// 키를 요구하는 서버는 칸 토큰이 있어야 뜬다 — 토큰 없이는 헤더를 인증된 호출자가 보냈다고 믿을 수 없다.
+    #[test]
+    fn require_data_key_without_any_cell_token_fails_validation() {
+        let w = Wrapper::try_parse_from(["x", "--require-data-key"]).unwrap();
+        assert!(w.settings.validate().is_err());
+        let w = Wrapper::try_parse_from(["x", "--require-data-key", "--user", "org1"]).unwrap();
+        assert!(
+            w.settings.validate().is_err(),
+            "--user 단독으로도 토큰이 필요하다"
+        );
     }
 
     #[test]
