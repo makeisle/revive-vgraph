@@ -34,6 +34,23 @@ impl Default for EngineOptions {
     }
 }
 
+/// 공용A 요청 하나가 속한 사용자 문맥. 필드를 직접 열지 않아 값이 늘어도 호출부가 깨지지 않는다.
+/// (`Debug`는 사람이 읽는 값만 싣는다 — 뒤에 비밀 값이 더해지면 그 값은 가려서 찍는다.)
+#[derive(Debug, Clone)]
+pub struct TenantContext {
+    user: String,
+}
+
+impl TenantContext {
+    pub fn new(user: impl Into<String>) -> Self {
+        TenantContext { user: user.into() }
+    }
+
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+}
+
 enum Lookup {
     Found(GraphId),
     Ambiguous(Vec<GraphId>),
@@ -220,11 +237,27 @@ impl Engine {
         }
     }
 
+    /// 공용A(`--multi-tenant`)용 세션. 이름 공간 `t-{사용자}` 안의 그래프만 다룬다.
+    /// 호출자가 준 `TenantContext`로 만들며, 뒤 작업(저장 암호화 키 등)이 필드를 더할 수 있다.
+    pub fn tenant_session(&self, tenant: &TenantContext) -> Session {
+        let scope = if valid_tenant_user(tenant.user()) {
+            Scope::Tenant(SmolStr::new(format!("t-{}", tenant.user())))
+        } else {
+            Scope::Denied
+        };
+        self.session_with(tenant.user(), scope)
+    }
+
     pub fn session(&self, user: &str) -> Session {
+        self.session_with(user, Scope::Open)
+    }
+
+    fn session_with(&self, user: &str, scope: Scope) -> Session {
         Session {
             engine: self.clone(),
             user: user.to_string(),
             sid: self.inner.sid_counter.fetch_add(1, Ordering::SeqCst),
+            scope,
         }
     }
 
@@ -759,11 +792,46 @@ pub struct Session {
     engine: Engine,
     user: String,
     sid: u64,
+    scope: Scope,
+}
+
+/// 세션이 다룰 수 있는 이름 공간의 범위. `Open`(기본)은 이름 공간을 따지지 않는다 — 기존 동작 그대로.
+enum Scope {
+    Open,
+    /// 공용A: 이 이름 공간(`t-{사용자}`)의 그래프만. 비교는 문자열 전체 일치다(접두사 아님).
+    Tenant(SmolStr),
+    /// 공용A인데 사용자 이름이 규칙(`valid_tenant_user`)에 맞지 않는다 — 어떤 그래프도 다룰 수 없다.
+    Denied,
+}
+
+impl Scope {
+    fn allows(&self, ns: &str) -> bool {
+        match self {
+            Scope::Open => true,
+            Scope::Tenant(own) => own == ns,
+            Scope::Denied => false,
+        }
+    }
+
+    fn is_tenant(&self) -> bool {
+        !matches!(self, Scope::Open)
+    }
+}
+
+/// 공용A 사용자 이름 규칙: 영소문자·숫자·`-`·`_`, 1~128자. 소문자만 받는 것은 대소문자만 다른 두 사용자가
+/// 이름 공간 `t-Abc`·`t-abc`로 헷갈리는 일을 막기 위해서다(허브의 unitId는 소문자 UUID).
+pub fn valid_tenant_user(user: &str) -> bool {
+    const MAX_TENANT_USER_BYTES: usize = 128;
+    !user.is_empty()
+        && user.len() <= MAX_TENANT_USER_BYTES
+        && user
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
 }
 
 impl Session {
     fn acl(&self, ctx: &GraphCtx) -> Result<(), ResolveError> {
-        if self.user == ctx.owner {
+        if self.user == ctx.owner && self.scope.allows(&ctx.ns) {
             Ok(())
         } else {
             Err(ResolveError::NoPermission)
@@ -775,10 +843,28 @@ impl Session {
     /// 모르는 이름이면 레지스트리를 다시 읽어 본다. 레지스트리에 같은 이름이 둘 이상이면 `None`
     /// (한쪽을 고르지 않는다 — 사유는 `resolve`의 오류).
     pub fn graph_id(&self, ns: &str, slug: &str) -> Option<GraphId> {
+        // 공용A: 이름 공간 검사가 존재 확인보다 먼저다 — 남의 이름 공간은 있든 없든 똑같이 `None`.
+        if !self.scope.allows(ns) {
+            return None;
+        }
         match self.engine.lookup(ns, slug) {
-            Lookup::Found(id) => Some(id),
+            Lookup::Found(id) => self.visible(id).then_some(id),
             Lookup::Ambiguous(_) | Lookup::Missing => None,
         }
+    }
+
+    /// 공용A 세션이 이 그래프를 볼 수 있는가(소유자 일치). 열린 세션은 항상 참 — 기존 동작 그대로.
+    fn visible(&self, id: GraphId) -> bool {
+        if !self.scope.is_tenant() {
+            return true;
+        }
+        self.engine
+            .inner
+            .entries
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|e| e.owner == self.user && self.scope.allows(&e.ns))
     }
 
     /// 내가 소유한 그래프 목록 (ns, slug, id).
@@ -793,12 +879,16 @@ impl Session {
             .lock()
             .unwrap()
             .values()
-            .filter(|e| e.owner == self.user)
+            .filter(|e| e.owner == self.user && self.scope.allows(&e.ns))
             .map(|e| (e.ns.to_string(), e.slug.to_string(), e.id))
             .collect()
     }
 
     pub fn create_graph(&self, ns: &str, slug: &str) -> EngineResult<GraphId> {
+        // 공용A: 내 이름 공간 밖은 이름이 이미 있든 없든 같은 오류로 거부한다(존재 여부를 알리지 않는다).
+        if !self.scope.allows(ns) {
+            return Err(ResolveError::NoPermission.into());
+        }
         let key = (SmolStr::new(ns), SmolStr::new(slug));
         let exists = || EngineError::Corrupt(format!("graph exists: {ns}/{slug}"));
         if !matches!(self.engine.lookup_known(&key), Lookup::Missing) {
@@ -827,6 +917,10 @@ impl Session {
         let a: GraphAddr = addr
             .parse()
             .map_err(|e| ResolveError::BadAddr(format!("{e}")))?;
+        // 공용A: 이름 공간 검사 → 존재 확인 순서. 남의 이름 공간은 있든 없든 `NoPermission`.
+        if !self.scope.allows(&a.ns) {
+            return Err(ResolveError::NoPermission);
+        }
         let id = match self.engine.lookup(&a.ns, &a.slug) {
             Lookup::Found(id) => id,
             Lookup::Ambiguous(ids) => {
@@ -1305,6 +1399,10 @@ impl Session {
     pub fn discard(&self, es: EditSession) -> EngineResult<()> {
         let g = es.graph();
         let ctx = self.engine.ctx(g)?;
+        // 공용A에서만 소유자 검사를 한다 — 열린 세션의 동작은 이전과 같다.
+        if self.scope.is_tenant() {
+            self.acl(&ctx)?;
+        }
         let mut w = es.inner.lock().unwrap();
         Self::cleanup(&ctx, &mut w, self.sid);
         Ok(())
@@ -2160,6 +2258,12 @@ impl Session {
             let a: GraphAddr = addr
                 .parse()
                 .map_err(|e| EngineError::Link(format!("잘못된 링크 주소 {addr}: {e}")))?;
+            // 공용A: 이름 공간 밖 링크는 대상이 있든 없든 같은 문구로 거부한다(존재 확인보다 먼저).
+            if !self.scope.allows(&a.ns) {
+                return Err(EngineError::Link(
+                    "링크 대상이 이 사용자의 이름 공간 밖입니다".into(),
+                ));
+            }
             let key = format!("{}/{}", a.ns, a.slug);
             let gid = match self.engine.lookup(&a.ns, &a.slug) {
                 Lookup::Found(id) => id,
@@ -2176,6 +2280,12 @@ impl Session {
                 continue; // 그래프 내부 참조는 lockfile 불요
             }
             let tctx = self.engine.ctx(gid)?;
+            if self.scope.is_tenant() {
+                // 같은 이름 공간이라도 소유자가 다르면(옛 데이터) 링크할 수 없다.
+                self.acl(&tctx).map_err(|_| {
+                    EngineError::Link("링크 대상이 이 사용자의 이름 공간 밖입니다".into())
+                })?;
+            }
             let branch = a.branch.as_deref().unwrap_or("main").to_string();
             let head = tctx
                 .backend
@@ -2338,6 +2448,9 @@ impl Session {
             let Ok(tctx) = self.engine.ctx(gid) else {
                 continue;
             };
+            if self.scope.is_tenant() && self.acl(&tctx).is_err() {
+                continue; // 공용A: 내 소유가 아닌 대상의 머리·해시는 알리지 않는다
+            }
             let Ok(Some(cur_head)) = tctx.backend.get_ref(&branch) else {
                 continue;
             };
@@ -2430,6 +2543,9 @@ impl Session {
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| EngineError::Link("lockfile 파싱 실패".into()))?;
         let tctx = self.engine.ctx(gid)?;
+        if self.scope.is_tenant() {
+            self.acl(&tctx)?;
+        }
         let tstate = self.engine.materialize_state(&tctx, to)?;
         let mut tmap = tmap;
         tmap.insert(SmolStr::new("pin"), Value::Str(to.to_string()));
