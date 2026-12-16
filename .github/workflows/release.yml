@@ -30,12 +30,13 @@ jobs:
             target: x86_64-unknown-linux-gnu
             # 저장 암호화(SQLCipher, OpenSSL 소스 빌드). 공용 칸 엔진(serve --require-data-key)에 필요하다.
             features: vgraph-mcp/sqlcipher-vendored
-          # 정적 링크 — glibc 버전에 묶이지 않는 배포본.
-          # 저장 암호화는 켜지 않는다: musl-gcc 로 OpenSSL(openssl-src)을 소스 빌드할 수 있는지 확인하지 못했다.
-          # 이 배포본은 --require-data-key 로 시작되지 않는다.
+          # 정적 링크 — glibc 버전에 묶이지 않는 배포본. 공용 칸(x86)이 받는 파일이 이것이다
+          # (revive-vgraph-hub deploy/cell-bootstrap.sh). 그래서 저장 암호화를 반드시 켠다.
+          # openssl-src 는 musl 타깃에서 no-engine·no-async 로 설정해(linux/version.h 불필요) musl-gcc 로 빌드한다.
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             apt: musl-tools
+            features: vgraph-mcp/sqlcipher-vendored
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             apt: gcc-aarch64-linux-gnu
@@ -96,16 +97,37 @@ jobs:
         run: |
           cargo build --release --locked --target ${{ matrix.target }} -p vgraph-cli -p vgraph-mcp ${FEATURES:+--features "$FEATURES"}
 
+      # musl 파일은 정적 링크여야 한다(칸 운영체제의 glibc 버전과 무관하게 뜨도록).
+      # 프로그램 인터프리터(INTERP)가 있거나 동적 라이브러리 의존(NEEDED)이 있으면 잡을 실패시킨다.
+      - name: Assert static linking (musl)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in vgraph vgraph-mcp; do
+            bin=target/${{ matrix.target }}/release/$name
+            headers="$(readelf -lW "$bin")"
+            dynamic="$(readelf -dW "$bin" 2>&1)"
+            echo "== $name =="; echo "$headers" | grep -E 'INTERP|DYNAMIC|Elf file type' || true; echo "$dynamic" | grep -E 'NEEDED|no dynamic section' || true
+            if echo "$headers" | grep -q 'INTERP'; then
+              echo "::error::$name has a program interpreter (dynamically linked)"; exit 1
+            fi
+            if echo "$dynamic" | grep -q 'NEEDED'; then
+              echo "::error::$name has NEEDED shared-library entries (dynamically linked)"; exit 1
+            fi
+          done
+
       # 저장 암호화를 켠 리눅스 빌드는 --require-data-key 로 실제로 시작해야 한다.
       # 이 기능이 꺼진 실행 파일은 "저장 암호화(sqlcipher 기능)를 켜고 빌드한" 문구로 시작을 거부한다.
+      # 칸이 받는 musl 파일이 판정 대상이고, gnu(x86_64)도 같은 러너에서 실행되므로 함께 확인한다.
       # aarch64 는 실행할 수 없어 건너뛴다(빌드 성공만 확인). 토큰은 이 단계에서 만든 임시 값이며 비밀이 아니다.
       - name: Start test with --require-data-key (native, encryption on)
-        if: matrix.features != '' && matrix.target == 'x86_64-unknown-linux-gnu'
+        if: matrix.features != '' && matrix.target != 'aarch64-unknown-linux-gnu'
         shell: bash
         run: |
           set -euo pipefail
           mcp=target/${{ matrix.target }}/release/vgraph-mcp
-          dir="$RUNNER_TEMP/vg-key"
+          dir="$RUNNER_TEMP/vg-key-${{ matrix.target }}"
           mkdir -p "$dir"
           printf 'ci-throwaway-cell-token' > "$dir/cell.token"
           "$mcp" serve --root "$dir/data" --listen 127.0.0.1:0 --user ci-unit \
