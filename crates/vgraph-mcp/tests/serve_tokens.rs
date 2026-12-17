@@ -149,6 +149,23 @@ fn add_token(root: &Path, user: &str) -> (String, String) {
     (id, token)
 }
 
+/// 위임 토큰(`token add --delegate`)을 발급하고 (id, 원문)을 돌려준다.
+fn add_delegate_token(root: &Path, user: &str) -> (String, String) {
+    let out = run_cli(&["token", "add", user, "--delegate", "--root", path_str(root)]);
+    assert!(
+        out.status.success(),
+        "token add --delegate 실패: {}",
+        text(&out)
+    );
+    let token = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let id = token_rows(root)
+        .into_iter()
+        .find(|r| r[1] == user && r[3].contains("위임") && !r[3].contains("폐기"))
+        .map(|r| r[0].clone())
+        .expect("list에 위임 토큰이 '위임'으로 보여야 함");
+    (id, token)
+}
+
 fn revoke(root: &Path, id: &str) -> Output {
     run_cli(&["token", "revoke", id, "--root", path_str(root)])
 }
@@ -554,6 +571,95 @@ fn without_tokens_option_user_header_is_still_honoured() {
         named.call("vgraph_list", json!({}))["graphs"][0]["name"],
         json!(GRAPH)
     );
+}
+
+#[test]
+fn delegate_token_follows_user_header_as_author() {
+    let dir = TempDir::new().unwrap();
+    let (_, alice) = add_token(dir.path(), "alice");
+    let (_, hub) = add_delegate_token(dir.path(), "hub");
+    let srv = Server::with_tokens(dir.path());
+    seed_as(srv.addr, &alice);
+
+    // 위임 토큰 + 헤더 alice → alice로 행동한다(자기 그래프가 보이고 편집된다).
+    let m = Mcp::as_token(srv.addr, &hub, &[(USER_HEADER, "alice")]);
+    let list = m.call("vgraph_list", json!({}));
+    assert_eq!(list["graphs"][0]["name"], json!(GRAPH), "{list}");
+    let (is_err, body) = m.edit_prop(5);
+    assert!(!is_err, "위임 토큰이 헤더 사용자로 편집하지 못함: {body}");
+    // 앞뒤 공백은 잘라 쓴다.
+    let padded = Mcp::as_token(srv.addr, &hub, &[(USER_HEADER, "  alice  ")]);
+    assert_eq!(
+        padded.call("vgraph_list", json!({}))["graphs"][0]["name"],
+        json!(GRAPH)
+    );
+
+    // 헤더가 없으면 토큰 주체(hub)다 — alice의 그래프가 보이지 않는다.
+    let none = Mcp::as_token(srv.addr, &hub, &[]);
+    assert_eq!(none.call("vgraph_list", json!({}))["graphs"], json!([]));
+    // 빈 헤더 값도 헤더 없음으로 본다.
+    let blank = Mcp::as_token(srv.addr, &hub, &[(USER_HEADER, "")]);
+    assert_eq!(blank.call("vgraph_list", json!({}))["graphs"], json!([]));
+}
+
+#[test]
+fn plain_token_of_same_user_still_ignores_header() {
+    // 한 사용자가 위임 토큰과 일반 토큰을 함께 가져도 일반 토큰은 헤더를 따르지 않는다.
+    let dir = TempDir::new().unwrap();
+    let (_, alice) = add_token(dir.path(), "alice");
+    let (_, hub_plain) = add_token(dir.path(), "hub");
+    let (_, _hub_delegate) = add_delegate_token(dir.path(), "hub");
+    let srv = Server::with_tokens(dir.path());
+    seed_as(srv.addr, &alice);
+
+    let m = Mcp::as_token(srv.addr, &hub_plain, &[(USER_HEADER, "alice")]);
+    assert_eq!(m.call("vgraph_list", json!({}))["graphs"], json!([]));
+    let (is_err, body) = m.edit_prop(9);
+    assert!(is_err, "일반 토큰이 헤더로 alice 행세를 함: {body}");
+}
+
+#[test]
+fn delegate_header_with_invalid_value_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let (_, hub) = add_delegate_token(dir.path(), "hub");
+    let srv = Server::with_tokens(dir.path());
+    let auth = bearer(&hub);
+    let too_long = "a".repeat(129);
+    for bad in ["a b", too_long.as_str()] {
+        let r = send(
+            &url_of(srv.addr),
+            &[("Authorization", auth.as_str()), (USER_HEADER, bad)],
+            &initialize_body(),
+        );
+        assert_eq!(
+            r.json()["error"]["code"],
+            json!(-32600),
+            "잘못된 작성자 헤더가 받아들여짐 ({bad:?}): {} {}",
+            r.status,
+            r.body
+        );
+    }
+    // 경계: 정확히 128자는 받아들인다.
+    let max = "a".repeat(128);
+    let r = send(
+        &url_of(srv.addr),
+        &[
+            ("Authorization", auth.as_str()),
+            (USER_HEADER, max.as_str()),
+        ],
+        &initialize_body(),
+    );
+    assert!(r.json().get("error").is_none(), "{}", r.body);
+}
+
+#[test]
+fn revoked_delegate_token_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let (id, hub) = add_delegate_token(dir.path(), "hub");
+    let srv = Server::with_tokens(dir.path());
+    assert_eq!(status_with(srv.addr, Some(&bearer(&hub))), 200);
+    assert!(revoke(dir.path(), &id).status.success());
+    assert_eq!(status_with(srv.addr, Some(&bearer(&hub))), 401);
 }
 
 #[test]

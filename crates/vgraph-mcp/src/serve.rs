@@ -71,6 +71,7 @@ const SERVE_LONG_ABOUT: &str = "\
 이 토큰은 모든 접속이 함께 쓰는 하나입니다. 사용자마다 따로 주려면 --tokens 를 쓰세요:
   vgraph-mcp token add <사용자> 로 발급하고 vgraph-mcp serve --tokens <파일> 로 띄우면,
   토큰이 사용자를 정하고(X-Vgraph-User 는 무시) 폐기(token revoke)는 재시작 없이 바로 적용됩니다.
+  단 token add --delegate 로 발급한 위임 토큰은 X-Vgraph-User 를 커밋 작성자로 따릅니다(허브 같은 신뢰된 중계용).
   --tokens 는 --token·--token-file 과 함께 쓸 수 없습니다. 주지 않으면 지금까지처럼 동작합니다.
 
 밖으로 여는 예 (인증서·키는 PEM 파일, 개인키는 PKCS#8·PKCS#1·SEC1 형식 모두 읽습니다):
@@ -547,7 +548,11 @@ fn serve(args: ServeArgs) -> anyhow::Result<()> {
 
     let path_policy = settings.exchange_policy()?;
     let server = Arc::new(build_server(settings.common)?.with_path_policy(path_policy));
-    let router = Arc::new(Router::new(Arc::clone(&server), default_user));
+    let router = Arc::new(Router::new(
+        Arc::clone(&server),
+        default_user,
+        verifier.clone(),
+    ));
     let mut opts = HttpOptions::new(listen)
         .forward_header(USER_HEADER)
         .forward_header(WORKSPACE_HEADER);
@@ -563,6 +568,7 @@ fn serve(args: ServeArgs) -> anyhow::Result<()> {
     }
     if let Some(verifier) = verifier {
         // 거부 사유(없는 토큰·폐기·형식 오류)는 응답으로 구분해 알리지 않는다.
+        // 주체는 사용자 이름이 아니라 토큰 항목 id다 — 의미는 Router::author가 푼다.
         opts = opts.authenticator(move |headers| {
             let presented = headers.bearer().ok_or(Unauthorized)?;
             verifier
@@ -834,16 +840,34 @@ async fn stop_requested(stop_file: &Path) {
 struct Router {
     server: Arc<McpServer>,
     default_user: String,
+    /// `--tokens` 모드의 검증기. 있으면 인증기가 넘긴 주체(토큰 항목 id)로 사용자를 정한다.
+    verifier: Option<Arc<tokens::Verifier>>,
     /// 작업 공간 헤더가 없는 MCP 세션에 서버가 붙인 이름 (세션 ID -> `s-<ULID>`).
     /// 세션이 DELETE로 끝나면 `forget`이 지운다.
     auto_workspaces: Mutex<HashMap<String, String>>,
 }
 
+/// 위임 토큰이 보낸 작성자 헤더를 검증한다. 앞뒤 공백을 자르고, 비어 있으면(또는 헤더가 없으면)
+/// `None` — 토큰 주체를 쓴다. 사용자 이름 규칙(`tokens::check_user`)을 어기면 오류로 거절한다.
+fn delegated_author(header: Option<&str>) -> anyhow::Result<Option<&str>> {
+    let Some(name) = header.map(str::trim).filter(|u| !u.is_empty()) else {
+        return Ok(None);
+    };
+    tokens::check_user(name)
+        .map_err(|e| anyhow::anyhow!("{USER_HEADER} 헤더가 올바르지 않습니다: {e}"))?;
+    Ok(Some(name))
+}
+
 impl Router {
-    fn new(server: Arc<McpServer>, default_user: String) -> Self {
+    fn new(
+        server: Arc<McpServer>,
+        default_user: String,
+        verifier: Option<Arc<tokens::Verifier>>,
+    ) -> Self {
         Router {
             server,
             default_user,
+            verifier,
             auto_workspaces: Mutex::new(HashMap::new()),
         }
     }
@@ -871,16 +895,35 @@ impl Router {
         }
     }
 
-    fn identity(&self, msg: &Value, ctx: &RequestContext) -> anyhow::Result<Identity> {
-        // 인증된 주체(토큰의 사용자)가 있으면 그것이 사용자다 — 자기 신고 헤더는 보지 않는다.
-        let user = match ctx.principal.as_deref() {
-            Some(authenticated) => authenticated,
-            None => ctx
-                .header(USER_HEADER)
+    /// 이 요청의 사용자(커밋 작성자). 토큰 모드에서 인증기가 넘긴 주체는 토큰 항목 id이고,
+    /// 여기서 검증기에 다시 물어 사용자·위임 여부를 얻는다(사용자 이름만으로는 같은 사용자의
+    /// 위임/일반 토큰을 구분할 수 없다). 항목이 없으면(그 사이 폐기·재적재) 거절한다.
+    fn author(&self, ctx: &RequestContext) -> anyhow::Result<String> {
+        let header = ctx.header(USER_HEADER);
+        let Some(verifier) = &self.verifier else {
+            return Ok(header
                 .map(str::trim)
                 .filter(|u| !u.is_empty())
-                .unwrap_or(&self.default_user),
+                .unwrap_or(&self.default_user)
+                .to_string());
         };
+        let subject = ctx
+            .principal
+            .as_deref()
+            .and_then(|id| verifier.resolve(id))
+            .ok_or_else(|| anyhow::anyhow!("토큰이 더는 유효하지 않습니다"))?;
+        // 위임 권한이 없는 토큰은 자기 신고 헤더를 보지 않는다.
+        if subject.delegate {
+            if let Some(name) = delegated_author(header)? {
+                return Ok(name.to_string());
+            }
+        }
+        Ok(subject.user)
+    }
+
+    fn identity(&self, msg: &Value, ctx: &RequestContext) -> anyhow::Result<Identity> {
+        let user = self.author(ctx)?;
+        let user = user.as_str();
         if let Some(name) = ctx.header(WORKSPACE_HEADER) {
             return Identity::new(user, Some(name.trim().to_string()));
         }
