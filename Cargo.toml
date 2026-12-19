@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -34,5 +34,10 @@ ulid = "1"
 sha2 = "0.10"
 chrono = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
+# 저장 암호화(고객별 데이터 키) — 셋 다 Cargo.lock에 이미 있던 버전이다.
+# base64 는 0.22 로 고정: 이 서버가 이미 ureq 로 컴파일하는 버전이라 새로 컴파일하는 크레이트가 없다(0.23 은 pem 전용).
+base64 = "0.22"
+zeroize = "1"
+subtle = "2"
 ureq = { version = "2", features = ["json"] }
 tempfile = "3"

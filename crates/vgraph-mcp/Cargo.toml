@@ -28,6 +28,11 @@ sha2 = { workspace = true, optional = true }
 [features]
 default = ["server"]
 # 상주 HTTP 서버. 끄면 tokio·axum 없이 stdio 서버만 남는다(라이브러리 사용처는 default-features = false).
+# 고객별 데이터 키 저장 암호화(SQLCipher). 기본은 꺼짐 — 허브 배포 빌드는 이 기능을 켠다.
+# 꺼진 빌드는 `--require-data-key`·키 헤더를 받으면 평문으로 저장하지 않고 거부한다.
+sqlcipher = ["vgraph-engine/sqlcipher", "vgraph-vec/sqlcipher"]
+# OpenSSL 을 소스로 함께 빌드해 정적 연결(perl·make 필요). 리눅스 배포용.
+sqlcipher-vendored = ["sqlcipher", "vgraph-engine/sqlcipher-vendored", "vgraph-vec/sqlcipher-vendored"]
 server = ["dep:fs4", "dep:tokio", "dep:ulid", "dep:sha2", "dep:getrandom", "mcp-kit/tls", "dep:winreg"]
 
 [dev-dependencies]
