@@ -74,6 +74,7 @@ const SERVE_LONG_ABOUT: &str = "\
 이 토큰은 모든 접속이 함께 쓰는 하나입니다. 사용자마다 따로 주려면 --tokens 를 쓰세요:
   vgraph-mcp token add <사용자> 로 발급하고 vgraph-mcp serve --tokens <파일> 로 띄우면,
   토큰이 사용자를 정하고(X-Vgraph-User 는 무시) 폐기(token revoke)는 재시작 없이 바로 적용됩니다.
+  단 token add --delegate 로 발급한 위임 토큰은 X-Vgraph-User 를 커밋 작성자로 따릅니다(허브 같은 신뢰된 중계용).
   --tokens 는 --token·--token-file 과 함께 쓸 수 없습니다. 주지 않으면 지금까지처럼 동작합니다.
 
 밖으로 여는 예 (인증서·키는 PEM 파일, 개인키는 PKCS#8·PKCS#1·SEC1 형식 모두 읽습니다):
@@ -599,8 +600,13 @@ fn serve(args: ServeArgs) -> anyhow::Result<()> {
     }
     let server = Arc::new(server);
     let router = Arc::new(
-        Router::new(Arc::clone(&server), default_user, multi_tenant)
-            .with_data_key_policy(token.is_some() || verifier.is_some(), require_data_key),
+        Router::new(
+            Arc::clone(&server),
+            default_user,
+            verifier.clone(),
+            multi_tenant,
+        )
+        .with_data_key_policy(token.is_some() || verifier.is_some(), require_data_key),
     );
     let mut opts = HttpOptions::new(listen)
         .forward_header(USER_HEADER)
@@ -618,6 +624,7 @@ fn serve(args: ServeArgs) -> anyhow::Result<()> {
     }
     if let Some(verifier) = verifier {
         // 거부 사유(없는 토큰·폐기·형식 오류)는 응답으로 구분해 알리지 않는다.
+        // 주체는 사용자 이름이 아니라 토큰 항목 id다 — 의미는 Router::author가 푼다.
         opts = opts.authenticator(move |headers| {
             let presented = headers.bearer().ok_or(Unauthorized)?;
             verifier
@@ -889,6 +896,8 @@ async fn stop_requested(stop_file: &Path) {
 struct Router {
     server: Arc<McpServer>,
     default_user: String,
+    /// `--tokens` 모드의 검증기. 있으면 인증기가 넘긴 주체(토큰 항목 id)로 사용자를 정한다.
+    verifier: Option<Arc<tokens::Verifier>>,
     /// 작업 공간 헤더가 없는 MCP 세션에 서버가 붙인 이름 (세션 ID -> `s-<ULID>`).
     /// 세션이 DELETE로 끝나면 `forget`이 지운다.
     auto_workspaces: Mutex<HashMap<String, String>>,
@@ -901,11 +910,28 @@ struct Router {
     require_data_key: bool,
 }
 
+/// 위임 토큰이 보낸 작성자 헤더를 검증한다. 앞뒤 공백을 자르고, 비어 있으면(또는 헤더가 없으면)
+/// `None` — 토큰 주체를 쓴다. 사용자 이름 규칙(`tokens::check_user`)을 어기면 오류로 거절한다.
+fn delegated_author(header: Option<&str>) -> anyhow::Result<Option<&str>> {
+    let Some(name) = header.map(str::trim).filter(|u| !u.is_empty()) else {
+        return Ok(None);
+    };
+    tokens::check_user(name)
+        .map_err(|e| anyhow::anyhow!("{USER_HEADER} 헤더가 올바르지 않습니다: {e}"))?;
+    Ok(Some(name))
+}
+
 impl Router {
-    fn new(server: Arc<McpServer>, default_user: String, multi_tenant: bool) -> Self {
+    fn new(
+        server: Arc<McpServer>,
+        default_user: String,
+        verifier: Option<Arc<tokens::Verifier>>,
+        multi_tenant: bool,
+    ) -> Self {
         Router {
             server,
             default_user,
+            verifier,
             multi_tenant,
             auto_workspaces: Mutex::new(HashMap::new()),
             authenticated: false,
@@ -975,12 +1001,19 @@ impl Router {
         })
     }
 
-    fn identity_without_key(&self, msg: &Value, ctx: &RequestContext) -> anyhow::Result<Identity> {
-        let user = if self.multi_tenant {
-            // 공용A: 칸 토큰으로 인증된 호출자(허브)가 보낸 헤더만이 사용자다. 토큰의 이름과 서버 기본 사용자는
-            // 쓰지 않고, 헤더가 없거나 규칙에 맞지 않으면 거부한다(인증 자체는 서버 기동이 토큰을 강제한다).
-            let user = ctx
-                .header(USER_HEADER)
+    /// 이 요청의 사용자(커밋 작성자). 토큰 모드에서 인증기가 넘긴 주체는 토큰 항목 id이고,
+    /// 여기서 검증기에 다시 물어 사용자·위임 여부를 얻는다(사용자 이름만으로는 같은 사용자의
+    /// 위임/일반 토큰을 구분할 수 없다). 항목이 없으면(그 사이 폐기·재적재) 거절한다.
+    ///
+    /// 공용A(`--multi-tenant`)는 위임 규칙을 쓰지 않는다: 칸 토큰으로 인증된 호출자(허브)가 보낸 헤더만이
+    /// 사용자이고, 토큰의 이름과 서버 기본 사용자는 쓰지 않는다. 헤더가 없거나 규칙에 맞지 않으면 거부한다
+    /// (인증 자체는 서버 기동이 토큰을 강제한다).
+    /// 공용B(`--require-data-key`, 공용A 아님)도 위임 규칙을 건너뛴다: 조직 프로세스의 사용자는 합치기 전
+    /// dev처럼 토큰의 사용자이고 자기 신고 헤더는 보지 않는다.
+    fn author(&self, ctx: &RequestContext) -> anyhow::Result<String> {
+        let header = ctx.header(USER_HEADER);
+        if self.multi_tenant {
+            let user = header
                 .map(str::trim)
                 .filter(|u| !u.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("{USER_HEADER} 헤더가 필요합니다"))?;
@@ -988,18 +1021,32 @@ impl Router {
                 valid_tenant_user(user),
                 "{USER_HEADER} 값이 올바르지 않습니다 (영소문자·숫자·-·_, 128자 이하)"
             );
-            user
-        } else {
-            // 인증된 주체(토큰의 사용자)가 있으면 그것이 사용자다 — 자기 신고 헤더는 보지 않는다.
-            match ctx.principal.as_deref() {
-                Some(authenticated) => authenticated,
-                None => ctx
-                    .header(USER_HEADER)
-                    .map(str::trim)
-                    .filter(|u| !u.is_empty())
-                    .unwrap_or(&self.default_user),
-            }
+            return Ok(user.to_string());
+        }
+        let Some(verifier) = &self.verifier else {
+            return Ok(header
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .unwrap_or(&self.default_user)
+                .to_string());
         };
+        let subject = ctx
+            .principal
+            .as_deref()
+            .and_then(|id| verifier.resolve(id))
+            .ok_or_else(|| anyhow::anyhow!("토큰이 더는 유효하지 않습니다"))?;
+        // 위임 권한이 없는 토큰은 자기 신고 헤더를 보지 않는다. 공용B 조직 프로세스는 위임 토큰도 같다.
+        if subject.delegate && !self.require_data_key {
+            if let Some(name) = delegated_author(header)? {
+                return Ok(name.to_string());
+            }
+        }
+        Ok(subject.user)
+    }
+
+    fn identity_without_key(&self, msg: &Value, ctx: &RequestContext) -> anyhow::Result<Identity> {
+        let user = self.author(ctx)?;
+        let user = user.as_str();
         if let Some(name) = ctx.header(WORKSPACE_HEADER) {
             return Identity::new(user, Some(name.trim().to_string()));
         }
@@ -1132,8 +1179,7 @@ mod tenant_tests {
         settings: ServeSettings,
     }
 
-    fn router(multi_tenant: bool) -> (Router, TempDir) {
-        let dir = TempDir::new().unwrap();
+    fn server_in(dir: &TempDir, multi_tenant: bool) -> McpServer {
         let server = McpServer::new(McpConfig {
             root: dir.path().to_path_buf(),
             user: "local".into(),
@@ -1141,10 +1187,89 @@ mod tenant_tests {
             embed: Default::default(),
         })
         .unwrap();
+        if multi_tenant {
+            server.with_multi_tenant()
+        } else {
+            server
+        }
+    }
+
+    /// 검증기 없는 Router(단일 `--token`·토큰 없음). 서버는 `multi_tenant`와 같은 모드다.
+    fn router(multi_tenant: bool) -> (Router, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let server = server_in(&dir, multi_tenant);
         (
-            Router::new(Arc::new(server), "local".into(), multi_tenant),
+            Router::new(Arc::new(server), "local".into(), None, multi_tenant),
             dir,
         )
+    }
+
+    /// 실제 서버 기동과 같은 조립: `--tokens` 검증기 + 데이터 키 정책(도착한 요청은 모두 Bearer를 통과함).
+    fn token_router(
+        multi_tenant: bool,
+        require_data_key: bool,
+        default_user: &str,
+        verifier: &Arc<tokens::Verifier>,
+    ) -> (Router, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let server = server_in(&dir, multi_tenant);
+        let router = Router::new(
+            Arc::new(server),
+            default_user.into(),
+            Some(Arc::clone(verifier)),
+            multi_tenant,
+        )
+        .with_data_key_policy(true, require_data_key);
+        (router, dir)
+    }
+
+    #[derive(Parser)]
+    struct TokenCli {
+        #[command(subcommand)]
+        cmd: tokens::TokenCommand,
+    }
+
+    /// 실제 `token add`로 (사용자, 위임 여부) 항목을 발급하고 항목 id들을 같은 순서로 돌려준다.
+    /// 인증기가 `ctx.principal`로 넘기는 값이 바로 이 id다.
+    fn issue_tokens(entries: &[(&str, bool)]) -> (TempDir, Arc<tokens::Verifier>, Vec<String>) {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("tokens.jsonl");
+        let path = file.to_str().unwrap();
+        let mut ids = Vec::new();
+        for (user, delegate) in entries {
+            let mut argv = vec!["x", "add", *user, "--tokens", path];
+            if *delegate {
+                argv.push("--delegate");
+            }
+            tokens::run(TokenCli::try_parse_from(argv).unwrap().cmd).unwrap();
+            let text = fs::read_to_string(&file).unwrap();
+            let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            ids.push(last["id"].as_str().unwrap().to_string());
+        }
+        let verifier = Arc::new(tokens::Verifier::open(&file).unwrap());
+        (dir, verifier, ids)
+    }
+
+    /// Router를 거친 도구 호출. JSON-RPC 오류(헤더 거절)와 도구 오류를 모두 `(오류 여부, 본문)`으로 돌려준다.
+    fn tool(r: &Router, c: &RequestContext, name: &str, args: Value) -> (bool, String) {
+        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": args } });
+        let resp = r.handle(&msg, c).expect("응답");
+        if let Some(e) = resp.get("error") {
+            return (true, e["message"].as_str().unwrap_or("").to_string());
+        }
+        let res = &resp["result"];
+        (
+            res["isError"].as_bool().unwrap_or(false),
+            res["content"][0]["text"].as_str().unwrap_or("").to_string(),
+        )
+    }
+
+    /// 성공해야 하는 호출. 실패하면 입력과 응답을 함께 보인다.
+    fn tool_ok(r: &Router, c: &RequestContext, name: &str, args: Value) -> Value {
+        let (is_err, text) = tool(r, c, name, args.clone());
+        assert!(!is_err, "{name} {args} 거부됨: {text}");
+        serde_json::from_str(&text).unwrap_or(Value::String(text))
     }
 
     fn ctx(principal: Option<&str>, user_header: Option<&str>) -> RequestContext {
@@ -1161,6 +1286,15 @@ mod tenant_tests {
         r.identity(&json!({"method": "tools/call"}), c)
             .map(|i| i.user().to_string())
     }
+
+    /// 데이터 키 헤더를 보지 않는 사용자 결정만(암호화 기능이 꺼진 빌드에서도 시험할 수 있다).
+    fn user_without_key(r: &Router, c: &RequestContext) -> anyhow::Result<String> {
+        r.identity_without_key(&json!({"method": "tools/call"}), c)
+            .map(|i| i.user().to_string())
+    }
+
+    /// 표준 base64(패딩 포함) 32바이트 = 0x01 × 32.
+    const ALL_ONES_KEY_B64: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
 
     #[test]
     fn tenant_user_comes_from_header_even_when_token_has_a_principal() {
@@ -1194,13 +1328,170 @@ mod tenant_tests {
 
     #[test]
     fn non_tenant_keeps_principal_priority_and_default_user() {
-        let (r, _d) = router(false);
+        // 합친 뒤 principal은 사용자 이름이 아니라 토큰 항목 id다 — 실제 검증기로 id를 만든다.
+        let (_t, verifier, ids) = issue_tokens(&[("alice", false)]);
+        let (r, _d) = token_router(false, false, "local", &verifier);
         assert_eq!(
-            user_of(&r, &ctx(Some("alice"), Some("bob"))).unwrap(),
+            user_of(&r, &ctx(Some(&ids[0]), Some("bob"))).unwrap(),
             "alice"
         );
+        // 검증기가 없는 서버(단일 --token·토큰 없음)에는 principal이 없다.
+        let (r, _d) = router(false);
         assert_eq!(user_of(&r, &ctx(None, None)).unwrap(), "local");
         assert_eq!(user_of(&r, &ctx(None, Some("Bob.X"))).unwrap(), "Bob.X");
+    }
+
+    /// 공용A(`--multi-tenant`) + 허브가 쓰는 칸 토큰(위임·일반 각각) + 사람 이름 헤더:
+    /// 헤더 값이 그대로 조직(이름 공간 `t-{헤더}`)이고, 다른 조직 그래프는 읽기·쓰기·커밋·로그 모두 거부된다.
+    /// 기대값 출처: 합치기 전 dev의 공용A 규칙(사용자는 헤더뿐, 토큰 주체는 쓰지 않음, 헤더 없음·규칙 위반은 거부)과
+    /// 계획서 VM1의 "`--multi-tenant`면 위임 작성자 규칙을 쓰지 않는다". 위임 규칙이 이기면 이 시험이 깨진다.
+    #[test]
+    fn multi_tenant_delegate_or_plain_token_uses_header_as_tenant_and_isolates_others() {
+        let (_t, verifier, ids) = issue_tokens(&[("hub", true), ("hub", false)]);
+        for (kind, id) in [("위임 토큰", &ids[0]), ("일반 토큰", &ids[1])] {
+            let (r, _d) = token_router(true, false, "local", &verifier);
+            let alice = ctx(Some(id), Some("alice"));
+            let bob = ctx(Some(id), Some("bob"));
+
+            // 사용자·이름 공간은 헤더 값이다 — 토큰 주체(hub)가 이기지 않는다.
+            assert_eq!(user_of(&r, &alice).unwrap(), "alice", "[{kind}]");
+            tool_ok(&r, &alice, "vgraph_create", json!({ "name": "t-alice/g" }));
+            tool_ok(&r, &bob, "vgraph_create", json!({ "name": "t-bob/g" }));
+            tool_ok(
+                &r,
+                &bob,
+                "vgraph_edit",
+                json!({ "graph": "t-bob/g", "ops": [
+                    { "op": "add_node", "labels": ["Item"], "slug": "secret", "props": {} } ] }),
+            );
+            tool_ok(
+                &r,
+                &bob,
+                "vgraph_commit",
+                json!({ "graph": "t-bob/g", "message": "bob" }),
+            );
+            let seen = tool_ok(&r, &alice, "vgraph_list", json!({}));
+            assert_eq!(
+                seen["graphs"].as_array().unwrap().len(),
+                1,
+                "[{kind}] {seen}"
+            );
+            assert_eq!(seen["graphs"][0]["name"], json!("t-alice/g"), "[{kind}]");
+
+            // 자기 이름 공간에서 커밋하면 작성자도 헤더 값이다.
+            tool_ok(
+                &r,
+                &alice,
+                "vgraph_edit",
+                json!({ "graph": "t-alice/g", "ops": [
+                    { "op": "add_node", "labels": ["Item"], "slug": "n1", "props": {} } ] }),
+            );
+            tool_ok(
+                &r,
+                &alice,
+                "vgraph_commit",
+                json!({ "graph": "t-alice/g", "message": "alice" }),
+            );
+            let log = tool_ok(&r, &alice, "vgraph_log", json!({ "graph": "t-alice/g" }));
+            assert_eq!(
+                log["commits"][0]["author"],
+                json!("alice"),
+                "[{kind}] {log}"
+            );
+
+            // 다른 조직(bob) 그래프: 같은 요청 문맥(같은 토큰)으로도 접근이 거부된다.
+            let bob_log_before = tool_ok(&r, &bob, "vgraph_log", json!({ "graph": "t-bob/g" }));
+            for (tool_name, args) in [
+                ("vgraph_show", json!({ "addr": "t-bob/g" })),
+                ("vgraph_log", json!({ "graph": "t-bob/g" })),
+                (
+                    "vgraph_edit",
+                    json!({ "graph": "t-bob/g", "ops": [
+                        { "op": "add_node", "labels": ["Item"], "slug": "x", "props": {} } ] }),
+                ),
+                (
+                    "vgraph_commit",
+                    json!({ "graph": "t-bob/g", "message": "intrusion" }),
+                ),
+                ("vgraph_create", json!({ "name": "t-bob/new" })),
+            ] {
+                let (is_err, text) = tool(&r, &alice, tool_name, args.clone());
+                assert!(
+                    is_err,
+                    "[{kind}] {tool_name} {args} 가 거부되지 않음: {text}"
+                );
+            }
+            let bob_log_after = tool_ok(&r, &bob, "vgraph_log", json!({ "graph": "t-bob/g" }));
+            assert_eq!(bob_log_before, bob_log_after, "[{kind}] bob 그래프가 바뀜");
+
+            // 헤더가 없거나 규칙(영소문자·숫자·-·_)에 맞지 않으면 토큰 주체로 물러나지 않고 거부한다.
+            for bad in [None, Some("   "), Some("Alice"), Some("a/b")] {
+                let c = ctx(Some(id), bad);
+                assert!(user_of(&r, &c).is_err(), "[{kind}] 헤더 {bad:?}가 통과함");
+                let (is_err, text) = tool(&r, &c, "vgraph_list", json!({}));
+                assert!(is_err, "[{kind}] 헤더 {bad:?}로 목록이 열림: {text}");
+            }
+        }
+    }
+
+    /// 공용B 조직 프로세스(`--require-data-key --user <조직> --tokens`)의 사용자: 합치기 전 dev와 같다.
+    /// 기대값 출처: 합치기 전 dev `identity_without_key` 비공용A 가지(serve.rs 993~1001행) —
+    /// 인증된 주체(토큰의 사용자)가 있으면 그것이 사용자이고 자기 신고 헤더는 보지 않는다. `--user`는
+    /// 주체가 없을 때만 쓰인다. 그래서 토큰 사용자(`orgtok`)와 `--user`(`orgflag`)를 일부러 다르게 두어
+    /// 어느 쪽이 이기는지 못박는다. 위임 토큰이어도 다른 조직 헤더(`org2`)를 따르면 안 된다 — 이를 어기면
+    /// 그 조직 프로세스의 작성자·이름 공간이 헤더로 바뀐다(원격 위임 규칙을 그대로 쓰면 이 시험이 깨진다).
+    #[test]
+    fn single_org_process_ignores_org_header_for_delegate_and_plain_tokens() {
+        let (_t, verifier, ids) = issue_tokens(&[("orgtok", true), ("orgtok", false)]);
+        let (r, _d) = token_router(false, true, "orgflag", &verifier);
+        for (kind, id) in [("위임 토큰", &ids[0]), ("일반 토큰", &ids[1])] {
+            // 헤더 없음: 토큰 사용자(--user가 아니다).
+            let none = ctx(Some(id), None);
+            assert_eq!(
+                user_without_key(&r, &none).unwrap(),
+                "orgtok",
+                "[{kind}] 헤더 없음"
+            );
+            // 다른 조직 헤더·형식이 틀린 헤더: 합치기 전처럼 보지 않는다(오류도 아니다).
+            for header in ["org2", "  org2  ", "a b", "ORG2"] {
+                let c = ctx(Some(id), Some(header));
+                assert_eq!(
+                    user_without_key(&r, &c).unwrap(),
+                    "orgtok",
+                    "[{kind}] 헤더 {header:?}가 사용자를 바꿈"
+                );
+            }
+            // 데이터 키 헤더까지 붙은 실제 요청 경로(identity)도 같다 — 암호화 기능이 켜진 빌드에서만 키를 받는다.
+            if ENCRYPTION_AVAILABLE {
+                let mut c = ctx(Some(id), Some("org2"));
+                c.headers.push((
+                    DATA_KEY_HEADER.to_ascii_lowercase(),
+                    ALL_ONES_KEY_B64.into(),
+                ));
+                assert_eq!(user_of(&r, &c).unwrap(), "orgtok", "[{kind}] 키 헤더 포함");
+            }
+        }
+        // 폐기·재적재로 항목이 사라진 주체는 거절한다(토큰 사용자로 물러나지 않는다).
+        assert!(user_without_key(&r, &ctx(Some("no-such-id"), None)).is_err());
+    }
+
+    /// 조직·프로젝트 칸(`--user <칸>`, 키 요구 없음)은 원격 위임 규칙 그대로다: 위임 토큰만 헤더를 따른다.
+    /// 공용B 예외(위 시험)가 이 경로까지 번지지 않았는지 지키는 회귀 시험이다.
+    #[test]
+    fn plain_process_keeps_remote_delegate_rule() {
+        let (_t, verifier, ids) = issue_tokens(&[("hub", true), ("hub", false)]);
+        let (r, _d) = token_router(false, false, "local", &verifier);
+        let (delegate, plain) = (&ids[0], &ids[1]);
+        assert_eq!(
+            user_of(&r, &ctx(Some(delegate), Some(" alice "))).unwrap(),
+            "alice"
+        );
+        assert_eq!(user_of(&r, &ctx(Some(delegate), None)).unwrap(), "hub");
+        assert!(user_of(&r, &ctx(Some(delegate), Some("a b"))).is_err());
+        assert_eq!(
+            user_of(&r, &ctx(Some(plain), Some("alice"))).unwrap(),
+            "hub"
+        );
     }
 
     #[test]

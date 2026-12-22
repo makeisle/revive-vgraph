@@ -43,8 +43,10 @@ const ABOUT: &str = "사용자별 접속 토큰을 발급·조회·폐기합니�
 const LONG_ABOUT: &str = "\
 사용자별 접속 토큰을 관리합니다. 서버를 `serve --tokens <파일>` 로 띄우면 이 토큰으로만 접속할 수 있고,
 토큰이 사용자를 정합니다(X-Vgraph-User 헤더는 무시됩니다).
+단, --delegate 로 발급한 위임 토큰은 헤더의 사용자를 커밋 작성자로 따릅니다(허브 같은 신뢰된 중계용).
 
   token add <사용자>   새 토큰을 발급해 표준 출력에 한 줄로 냅니다. 원문은 이때 한 번만 보입니다.
+                       --delegate 를 주면 위임 토큰입니다.
   token list           id·사용자·생성 시각·상태를 탭으로 나눠 보입니다 (원문·해시는 없습니다).
   token revoke <id>    토큰을 폐기합니다. 실행 중인 서버에 곧바로 반영됩니다(재시작 불필요).
 
@@ -86,6 +88,10 @@ impl FileArgs {
 pub struct AddArgs {
     /// 토큰이 대표할 사용자 이름 (공백·제어 문자 없이)
     user: String,
+    /// 위임 토큰으로 발급한다: 이 토큰으로 온 요청의 X-Vgraph-User 헤더를 커밋 작성자로 따른다
+    /// (허브처럼 사용자를 대신해 붙는 신뢰된 중계용. 일반 사용자 토큰에는 쓰지 마세요)
+    #[arg(long)]
+    delegate: bool,
     #[command(flatten)]
     file: FileArgs,
 }
@@ -102,7 +108,7 @@ pub fn run(command: TokenCommand) -> anyhow::Result<()> {
     match command {
         TokenCommand::Add(a) => {
             let store = TokenFile::new(a.file.path());
-            let (id, secret) = store.add(&a.user)?;
+            let (id, secret) = store.add(&a.user, a.delegate)?;
             // 원문은 표준 출력 한 줄만(스크립트가 그대로 받을 수 있게). 안내는 표준 오류로 낸다.
             println!("{secret}");
             eprintln!("토큰을 발급했습니다 (id {id}, 사용자 {}).", a.user);
@@ -111,7 +117,11 @@ pub fn run(command: TokenCommand) -> anyhow::Result<()> {
         }
         TokenCommand::List(f) => {
             for e in TokenFile::new(f.path()).read()? {
-                let state = if e.revoked { "폐기됨" } else { "사용 중" };
+                let state = match (e.revoked, e.delegate) {
+                    (true, _) => "폐기됨",
+                    (false, true) => "사용 중 (위임)",
+                    (false, false) => "사용 중",
+                };
                 println!("{}\t{}\t{}\t{state}", e.id, e.user, e.created);
             }
             Ok(())
@@ -136,6 +146,16 @@ struct Entry {
     /// UTC RFC 3339 (`2026-10-06T12:00:00Z`).
     created: String,
     revoked: bool,
+    /// 위임 토큰: `X-Vgraph-User` 헤더를 커밋 작성자(사용자)로 따른다. 허브 같은 신뢰하는 중계용.
+    /// 파일에 없으면 false(이전 형식과 호환).
+    delegate: bool,
+}
+
+/// 검증을 통과한 토큰 항목에서 서버가 쓰는 부분.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subject {
+    pub user: String,
+    pub delegate: bool,
 }
 
 impl Entry {
@@ -146,6 +166,9 @@ impl Entry {
             "hash": self.hash,
             "created": self.created,
         });
+        if self.delegate {
+            v["delegate"] = json!(true);
+        }
         if self.revoked {
             v["revoked"] = json!(true);
         }
@@ -172,6 +195,7 @@ impl Entry {
             hash,
             created: field("created")?,
             revoked: v.get("revoked").and_then(Value::as_bool).unwrap_or(false),
+            delegate: v.get("delegate").and_then(Value::as_bool).unwrap_or(false),
         })
     }
 }
@@ -302,7 +326,7 @@ impl TokenFile {
     }
 
     /// 새 토큰을 만들어 (id, 원문)을 돌려준다. 파일에는 해시만 덧붙인다.
-    fn add(&self, user: &str) -> anyhow::Result<(String, String)> {
+    fn add(&self, user: &str, delegate: bool) -> anyhow::Result<(String, String)> {
         check_user(user)?;
         // 깨진 파일 뒤에 덧붙이지 않는다.
         self.read()?;
@@ -313,6 +337,7 @@ impl TokenFile {
             hash: hash_hex(&secret),
             created: now_rfc3339(),
             revoked: false,
+            delegate,
         };
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(dir).map_err(|e| {
@@ -428,7 +453,22 @@ impl Verifier {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 제시된 토큰 원문이 사용 중인 토큰이면 그 사용자 이름. 폐기된 토큰·없는 토큰은 `None`.
+    /// 토큰 항목 id로 사용 중인 항목의 사용자·위임 여부를 다시 찾는다. 없거나 폐기됐으면 `None`.
+    /// 사용자 이름은 같은 사용자의 위임/일반 토큰을 구분하지 못하므로 항목 id로만 찾는다.
+    pub fn resolve(&self, id: &str) -> Option<Subject> {
+        let mut cache = self.cache();
+        self.refresh(&mut cache);
+        cache
+            .entries
+            .iter()
+            .find(|e| !e.revoked && e.id == id)
+            .map(|e| Subject {
+                user: e.user.clone(),
+                delegate: e.delegate,
+            })
+    }
+
+    /// 제시된 토큰 원문이 사용 중인 토큰이면 그 토큰 항목의 id. 폐기된 토큰·없는 토큰은 `None`.
     pub fn authenticate(&self, presented: &str) -> Option<String> {
         let mut cache = self.cache();
         self.refresh(&mut cache);
@@ -440,7 +480,7 @@ impl Verifier {
                 found = Some(e);
             }
         }
-        found.map(|e| e.user.clone())
+        found.map(|e| e.id.clone())
     }
 
     fn refresh(&self, cache: &mut Cache) {
@@ -534,6 +574,7 @@ mod tests {
             hash: hash_hex("x"),
             created: "2026-01-01T00:00:00Z".into(),
             revoked: true,
+            delegate: false,
         };
         assert_eq!(parse(&e.to_line()).unwrap(), vec![e.clone()]);
         let plain = Entry {
@@ -541,7 +582,13 @@ mod tests {
             ..e
         };
         assert!(!plain.to_line().contains("revoked"));
-        assert_eq!(parse(&plain.to_line()).unwrap(), vec![plain]);
+        assert!(!plain.to_line().contains("delegate"), "옛 형식 그대로");
+        assert_eq!(parse(&plain.to_line()).unwrap(), vec![plain.clone()]);
+        let delegated = Entry {
+            delegate: true,
+            ..plain
+        };
+        assert_eq!(parse(&delegated.to_line()).unwrap(), vec![delegated]);
 
         let err = parse("SECRET-LOOKING-VALUE").unwrap_err();
         assert!(err.contains('1') && !err.contains("SECRET"), "{err}");
@@ -553,14 +600,21 @@ mod tests {
     fn add_stores_only_the_hash_and_verifier_accepts_the_secret() {
         let dir = TempDir::new().unwrap();
         let s = store(&dir);
-        let (id, secret) = s.add("alice").unwrap();
+        let (id, secret) = s.add("alice", false).unwrap();
         let file = fs::read_to_string(&s.path).unwrap();
         assert!(!file.contains(&secret));
         assert!(file.contains(&hash_hex(&secret)));
         assert!(file.contains(&id));
 
         let v = Verifier::open(&s.path).unwrap();
-        assert_eq!(v.authenticate(&secret).as_deref(), Some("alice"));
+        assert_eq!(v.authenticate(&secret).as_deref(), Some(id.as_str()));
+        assert_eq!(
+            v.resolve(&id),
+            Some(Subject {
+                user: "alice".into(),
+                delegate: false
+            })
+        );
         assert_eq!(v.authenticate(&format!("{secret}x")), None);
         assert_eq!(v.authenticate(""), None);
         assert_eq!(
@@ -574,21 +628,30 @@ mod tests {
     fn verifier_follows_revoke_and_new_tokens_without_reopen() {
         let dir = TempDir::new().unwrap();
         let s = store(&dir);
-        let (id_a, a) = s.add("alice").unwrap();
+        let (id_a, a) = s.add("alice", false).unwrap();
         let v = Verifier::open(&s.path).unwrap();
         assert!(v.authenticate(&a).is_some());
 
         s.revoke(&id_a).unwrap();
         assert_eq!(v.authenticate(&a), None, "폐기 뒤에도 통과");
-        let (_, b) = s.add("bob").unwrap();
-        assert_eq!(v.authenticate(&b).as_deref(), Some("bob"));
+        assert_eq!(v.resolve(&id_a), None, "폐기된 항목이 다시 찾아짐");
+        let (id_b, b) = s.add("bob", true).unwrap();
+        assert_eq!(v.authenticate(&b).as_deref(), Some(id_b.as_str()));
+        assert_eq!(
+            v.resolve(&id_b),
+            Some(Subject {
+                user: "bob".into(),
+                delegate: true
+            })
+        );
+        assert_eq!(v.resolve("nope"), None);
     }
 
     #[test]
     fn revoke_errors_do_not_echo_input_and_double_revoke_fails() {
         let dir = TempDir::new().unwrap();
         let s = store(&dir);
-        let (id, _) = s.add("alice").unwrap();
+        let (id, _) = s.add("alice", false).unwrap();
         let err = s.revoke("vgt_SECRETVALUE").unwrap_err().to_string();
         assert!(!err.contains("SECRETVALUE"), "{err}");
         s.revoke(&id).unwrap();
@@ -599,7 +662,7 @@ mod tests {
     fn deleted_or_corrupt_file_denies_everyone_and_recovers() {
         let dir = TempDir::new().unwrap();
         let s = store(&dir);
-        let (_, a) = s.add("alice").unwrap();
+        let (_, a) = s.add("alice", false).unwrap();
         let v = Verifier::open(&s.path).unwrap();
         let good = fs::read_to_string(&s.path).unwrap();
 
@@ -620,8 +683,8 @@ mod tests {
         assert!(Verifier::open(&s.path).is_err());
         fs::write(&s.path, "garbage\n").unwrap();
         assert!(Verifier::open(&s.path).is_err());
-        assert!(s.add("alice").is_err());
+        assert!(s.add("alice", false).is_err());
         assert_eq!(fs::read_to_string(&s.path).unwrap(), "garbage\n");
-        assert!(s.add("bad name").is_err());
+        assert!(s.add("bad name", false).is_err());
     }
 }
