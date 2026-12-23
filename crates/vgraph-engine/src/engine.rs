@@ -25,12 +25,57 @@ use vgraph_store::{CasOutcome, EdgeRow, LinkRows, NodeRow, StorageBackend, Stora
 pub struct EngineOptions {
     /// commit 시 head 표현 동기 upsert (설계상 비동기 — v0은 인라인, 의미 동일).
     pub auto_upsert_head: bool,
+    /// 데이터 키 없이는 어떤 그래프도 열지 않는다(`serve --require-data-key`). 꺼짐이 기본.
+    pub require_data_key: bool,
 }
 impl Default for EngineOptions {
     fn default() -> Self {
         EngineOptions {
             auto_upsert_head: true,
+            require_data_key: false,
         }
+    }
+}
+
+pub use vgraph_store::sqlite::{
+    open_encrypted_connection, DataKey, KeyCheck, ENCRYPTION_AVAILABLE, KEY_REJECTED_MSG,
+    KEY_REQUIRED_MSG,
+};
+
+/// 공용A 요청 하나가 속한 사용자 문맥. 필드를 직접 열지 않아 값이 늘어도 호출부가 깨지지 않는다.
+/// `Debug`는 사람이 읽는 값만 싣고 데이터 키는 가려서 찍는다.
+#[derive(Clone)]
+pub struct TenantContext {
+    user: String,
+    key: Option<DataKey>,
+}
+
+impl TenantContext {
+    pub fn new(user: impl Into<String>) -> Self {
+        TenantContext {
+            user: user.into(),
+            key: None,
+        }
+    }
+
+    /// 이 요청의 데이터 키를 붙인다.
+    #[must_use]
+    pub fn with_data_key(mut self, key: DataKey) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+}
+
+impl std::fmt::Debug for TenantContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantContext")
+            .field("user", &self.user)
+            .field("key", &self.key.as_ref().map(|_| "<redacted>"))
+            .finish()
     }
 }
 
@@ -71,6 +116,9 @@ struct GraphCtx {
     slug: SmolStr,
     owner: String,
     backend: DynBackend,
+    /// 이 그래프를 연 키의 검증값(`None` = 평문으로 열림). 열린 그래프를 다른 세션이 쓸 때 키가 같은지 비교한다.
+    /// 처음 연 키가 프로세스 수명 동안 기준이다(키 교체는 범위 밖 — 바꾸려면 프로세스를 다시 띄운다).
+    key_check: Option<KeyCheck>,
     cache: Mutex<HashMap<Hash256, Arc<View>>>,
     io_reads: Arc<AtomicU64>,
     subs: Mutex<Vec<(Sender<GraphEvent>, Option<Vec<String>>)>>,
@@ -220,18 +268,72 @@ impl Engine {
         }
     }
 
+    /// 공용A(`--multi-tenant`)용 세션. 이름 공간 `t-{사용자}` 안의 그래프만 다룬다.
+    /// 호출자가 준 `TenantContext`로 만들며, 뒤 작업(저장 암호화 키 등)이 필드를 더할 수 있다.
+    pub fn tenant_session(&self, tenant: &TenantContext) -> Session {
+        let scope = if valid_tenant_user(tenant.user()) {
+            Scope::Tenant(SmolStr::new(format!("t-{}", tenant.user())))
+        } else {
+            Scope::Denied
+        };
+        let mut sess = self.session_with(tenant.user(), scope);
+        sess.engine.key = tenant.key.clone();
+        sess
+    }
+
     pub fn session(&self, user: &str) -> Session {
+        self.session_with(user, Scope::Open)
+    }
+
+    fn session_with(&self, user: &str, scope: Scope) -> Session {
         Session {
-            engine: self.clone(),
+            engine: SessionEngine {
+                engine: self.clone(),
+                user: user.to_string(),
+                scope: scope.clone(),
+                key: None,
+            },
             user: user.to_string(),
             sid: self.inner.sid_counter.fetch_add(1, Ordering::SeqCst),
+            scope,
         }
     }
 
-    fn ctx(&self, id: GraphId) -> EngineResult<Arc<GraphCtx>> {
+    /// 열린 그래프의 키와 이 요청의 키가 맞는지 본다. 소유자 검사를 이미 통과한 호출만 부른다.
+    fn check_key(ctx: &GraphCtx, key: Option<&DataKey>) -> Result<(), ResolveError> {
+        match (&ctx.key_check, key) {
+            (None, None) => Ok(()),
+            (Some(_), None) => Err(ResolveError::DataKeyRequired),
+            (None, Some(_)) => Err(ResolveError::DataKeyRejected), // 평문 그래프를 키로 열 수 없다
+            (Some(have), Some(k)) => {
+                if *have == k.check() {
+                    Ok(())
+                } else {
+                    Err(ResolveError::DataKeyRejected)
+                }
+            }
+        }
+    }
+
+    /// 저장소 층의 "키 때문에 열 수 없음"을 엔진 오류로 옮긴다. 그 밖의 저장소 오류는 그대로 둔다.
+    fn open_error(e: vgraph_store::StoreError) -> EngineError {
+        match &e {
+            vgraph_store::StoreError::Backend(m) if m == KEY_REJECTED_MSG => {
+                ResolveError::DataKeyRejected.into()
+            }
+            vgraph_store::StoreError::Backend(m) if m == KEY_REQUIRED_MSG => {
+                ResolveError::DataKeyRequired.into()
+            }
+            _ => e.into(),
+        }
+    }
+
+    /// 그래프를 연다(이미 열려 있으면 그것을, 그때는 키가 같은지만 본다). 소유자 검사는 부르는 쪽이 먼저 한다.
+    fn ctx(&self, id: GraphId, key: Option<&DataKey>) -> EngineResult<Arc<GraphCtx>> {
         {
             let graphs = self.inner.graphs.lock().unwrap();
             if let Some(c) = graphs.get(&id) {
+                Self::check_key(c, key)?;
                 return Ok(c.clone());
             }
         }
@@ -243,13 +345,18 @@ impl Engine {
             .get(&id)
             .cloned()
             .ok_or(ResolveError::UnknownGraph)?;
-        let backend = self.inner.provider.open_graph(id)?;
+        let backend = self
+            .inner
+            .provider
+            .open_graph_keyed(id, key)
+            .map_err(Self::open_error)?;
         let ctx = Arc::new(GraphCtx {
             id,
             ns: entry.ns.clone(),
             slug: entry.slug.clone(),
             owner: entry.owner.clone(),
             backend,
+            key_check: key.map(DataKey::check),
             cache: Mutex::new(HashMap::new()),
             io_reads: Arc::new(AtomicU64::new(0)),
             subs: Mutex::new(Vec::new()),
@@ -259,7 +366,8 @@ impl Engine {
         {
             let mut graphs = self.inner.graphs.lock().unwrap();
             if let Some(existing) = graphs.get(&id) {
-                return Ok(existing.clone()); // 동시에 연 다른 호출이 먼저 등록함
+                Self::check_key(existing, key)?; // 동시에 연 다른 호출이 먼저 등록함 — 그쪽 키와 맞는지 본다
+                return Ok(existing.clone());
             }
             graphs.insert(id, ctx.clone());
         }
@@ -756,14 +864,136 @@ impl EditSession {
 // ---------- Session (사용자 창구) ----------
 
 pub struct Session {
-    engine: Engine,
+    engine: SessionEngine,
     user: String,
     sid: u64,
+    scope: Scope,
+}
+
+/// 세션에 묶인 엔진 창구. 그래프를 여는 길(`ctx`)이 이것 하나라서 세션의 데이터 키를 빠뜨리고 여는 호출이
+/// 생기지 않는다. 그 밖의 `Engine` 기능은 `Deref`로 그대로 쓴다.
+struct SessionEngine {
+    engine: Engine,
+    /// 소유자 검사에 쓰는 세션 신원(`Session`의 같은 이름 필드와 같은 값, 만든 뒤 바뀌지 않는다).
+    user: String,
+    scope: Scope,
+    /// 이 세션이 그래프를 열 때 쓰는 데이터 키(없으면 평문 경로). 메모리에만 있다.
+    key: Option<DataKey>,
+}
+
+impl std::ops::Deref for SessionEngine {
+    type Target = Engine;
+    fn deref(&self) -> &Engine {
+        &self.engine
+    }
+}
+
+impl SessionEngine {
+    /// 서버가 키를 요구하는데(`require_data_key`) 이 세션에 키가 없으면 어떤 파일도 건드리기 전에 거부한다.
+    fn require_key_present(&self) -> Result<(), ResolveError> {
+        if self.engine.inner.opts.require_data_key && self.key.is_none() {
+            return Err(ResolveError::DataKeyRequired);
+        }
+        Ok(())
+    }
+
+    /// 이 세션이 그래프의 소유자인가 — `Session::acl`과 같은 기준을 등록부 항목으로 본다.
+    fn owns(&self, id: GraphId) -> Option<bool> {
+        self.engine
+            .inner
+            .entries
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|e| e.owner == self.user && self.scope.allows(&e.ns))
+    }
+
+    /// 이 세션이 쓰는 그래프를 연다. 소유자 검사는 이 호출 뒤 각 메서드의 `acl`이 한다(기존 구조 그대로 —
+    /// 소유자를 따지지 않는 열린 세션의 동작을 바꾸지 않는다). 다만 **키 오류는 소유자 검사보다 앞서 새면 안 된다**:
+    /// 남의 그래프를 키로 열다가 난 키 오류는 키가 맞든 틀리든 없든 똑같이 `NoPermission`으로 바꾼다.
+    fn ctx(&self, id: GraphId) -> EngineResult<Arc<GraphCtx>> {
+        self.require_key_present()?;
+        match self.engine.ctx(id, self.key.as_ref()) {
+            Err(e) if is_key_failure(&e) && self.owns(id) == Some(false) => {
+                Err(ResolveError::NoPermission.into())
+            }
+            other => other,
+        }
+    }
+
+    /// 소유자 검사 없이 연다 — 부르는 쪽이 자기 규칙(공용A 소유 확인, 다른 그래프 훑기)으로 걸러낼 때만 쓴다.
+    /// 키 요구와 키 검사는 `ctx`와 같다.
+    fn ctx_unscoped(&self, id: GraphId) -> EngineResult<Arc<GraphCtx>> {
+        self.require_key_present()?;
+        self.engine.ctx(id, self.key.as_ref())
+    }
+}
+
+/// "키 때문에 열 수 없음" 오류인가(키 필요·틀린 키). gc가 이 경우에만 실패로 멈춘다.
+fn is_key_failure(e: &EngineError) -> bool {
+    matches!(
+        e,
+        EngineError::Resolve(ResolveError::DataKeyRequired | ResolveError::DataKeyRejected)
+    )
+}
+
+impl Session {
+    /// 이 세션의 데이터 키를 정한다(공용B처럼 이름 공간 제한 없는 세션용).
+    #[must_use]
+    pub fn with_data_key(mut self, key: DataKey) -> Self {
+        self.engine.key = Some(key);
+        self
+    }
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("user", &self.user)
+            .field("sid", &self.sid)
+            .field("key", &self.engine.key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// 세션이 다룰 수 있는 이름 공간의 범위. `Open`(기본)은 이름 공간을 따지지 않는다 — 기존 동작 그대로.
+#[derive(Clone)]
+enum Scope {
+    Open,
+    /// 공용A: 이 이름 공간(`t-{사용자}`)의 그래프만. 비교는 문자열 전체 일치다(접두사 아님).
+    Tenant(SmolStr),
+    /// 공용A인데 사용자 이름이 규칙(`valid_tenant_user`)에 맞지 않는다 — 어떤 그래프도 다룰 수 없다.
+    Denied,
+}
+
+impl Scope {
+    fn allows(&self, ns: &str) -> bool {
+        match self {
+            Scope::Open => true,
+            Scope::Tenant(own) => own == ns,
+            Scope::Denied => false,
+        }
+    }
+
+    fn is_tenant(&self) -> bool {
+        !matches!(self, Scope::Open)
+    }
+}
+
+/// 공용A 사용자 이름 규칙: 영소문자·숫자·`-`·`_`, 1~128자. 소문자만 받는 것은 대소문자만 다른 두 사용자가
+/// 이름 공간 `t-Abc`·`t-abc`로 헷갈리는 일을 막기 위해서다(허브의 unitId는 소문자 UUID).
+pub fn valid_tenant_user(user: &str) -> bool {
+    const MAX_TENANT_USER_BYTES: usize = 128;
+    !user.is_empty()
+        && user.len() <= MAX_TENANT_USER_BYTES
+        && user
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
 }
 
 impl Session {
     fn acl(&self, ctx: &GraphCtx) -> Result<(), ResolveError> {
-        if self.user == ctx.owner {
+        if self.user == ctx.owner && self.scope.allows(&ctx.ns) {
             Ok(())
         } else {
             Err(ResolveError::NoPermission)
@@ -775,10 +1005,33 @@ impl Session {
     /// 모르는 이름이면 레지스트리를 다시 읽어 본다. 레지스트리에 같은 이름이 둘 이상이면 `None`
     /// (한쪽을 고르지 않는다 — 사유는 `resolve`의 오류).
     pub fn graph_id(&self, ns: &str, slug: &str) -> Option<GraphId> {
+        // 공용A: 이름 공간 검사가 존재 확인보다 먼저다 — 남의 이름 공간은 있든 없든 똑같이 `None`.
+        if !self.scope.allows(ns) {
+            return None;
+        }
         match self.engine.lookup(ns, slug) {
-            Lookup::Found(id) => Some(id),
+            Lookup::Found(id) => self.visible(id).then_some(id),
             Lookup::Ambiguous(_) | Lookup::Missing => None,
         }
+    }
+
+    /// 이 세션이 그래프의 소유자인가(등록부에 있고 소유자·이름 공간이 맞음).
+    fn owns_graph(&self, id: GraphId) -> bool {
+        self.engine.owns(id) == Some(true)
+    }
+
+    /// 공용A 세션이 이 그래프를 볼 수 있는가(소유자 일치). 열린 세션은 항상 참 — 기존 동작 그대로.
+    fn visible(&self, id: GraphId) -> bool {
+        if !self.scope.is_tenant() {
+            return true;
+        }
+        self.engine
+            .inner
+            .entries
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|e| e.owner == self.user && self.scope.allows(&e.ns))
     }
 
     /// 내가 소유한 그래프 목록 (ns, slug, id).
@@ -793,12 +1046,24 @@ impl Session {
             .lock()
             .unwrap()
             .values()
-            .filter(|e| e.owner == self.user)
+            .filter(|e| e.owner == self.user && self.scope.allows(&e.ns))
             .map(|e| (e.ns.to_string(), e.slug.to_string(), e.id))
             .collect()
     }
 
     pub fn create_graph(&self, ns: &str, slug: &str) -> EngineResult<GraphId> {
+        // 공용A: 내 이름 공간 밖은 이름이 이미 있든 없든 같은 오류로 거부한다(존재 여부를 알리지 않는다).
+        if !self.scope.allows(ns) {
+            return Err(ResolveError::NoPermission.into());
+        }
+        // 키 조건은 이름을 등록하기 전에 본다: 거부된 생성이 `registry.jsonl`에 이름을 남기지 않는다.
+        self.engine.require_key_present()?;
+        if self.engine.key.is_some() && !ENCRYPTION_AVAILABLE {
+            return Err(EngineError::Unsupported(
+                "이 실행 파일은 저장 암호화(sqlcipher)를 지원하지 않아 데이터 키를 쓸 수 없습니다"
+                    .into(),
+            ));
+        }
         let key = (SmolStr::new(ns), SmolStr::new(slug));
         let exists = || EngineError::Corrupt(format!("graph exists: {ns}/{slug}"));
         if !matches!(self.engine.lookup_known(&key), Lookup::Missing) {
@@ -827,6 +1092,10 @@ impl Session {
         let a: GraphAddr = addr
             .parse()
             .map_err(|e| ResolveError::BadAddr(format!("{e}")))?;
+        // 공용A: 이름 공간 검사 → 존재 확인 순서. 남의 이름 공간은 있든 없든 `NoPermission`.
+        if !self.scope.allows(&a.ns) {
+            return Err(ResolveError::NoPermission);
+        }
         let id = match self.engine.lookup(&a.ns, &a.slug) {
             Lookup::Found(id) => id,
             Lookup::Ambiguous(ids) => {
@@ -842,10 +1111,15 @@ impl Session {
             }
             Lookup::Missing => return Err(ResolveError::UnknownGraph),
         };
-        let ctx = self
-            .engine
-            .ctx(id)
-            .map_err(|_| ResolveError::UnknownGraph)?;
+        // 소유자·키 오류는 그대로 알리고(남의 그래프는 항상 NoPermission), 그 밖의 열기 실패는 이전처럼 "없는 그래프".
+        let ctx = self.engine.ctx(id).map_err(|e| match e {
+            EngineError::Resolve(
+                r @ (ResolveError::NoPermission
+                | ResolveError::DataKeyRequired
+                | ResolveError::DataKeyRejected),
+            ) => r,
+            _ => ResolveError::UnknownGraph,
+        })?;
         self.acl(&ctx)?;
         if let Some(c) = a.commit {
             if !ctx.backend.has_blob(&c).unwrap_or(false) {
@@ -1305,6 +1579,10 @@ impl Session {
     pub fn discard(&self, es: EditSession) -> EngineResult<()> {
         let g = es.graph();
         let ctx = self.engine.ctx(g)?;
+        // 공용A에서만 소유자 검사를 한다 — 열린 세션의 동작은 이전과 같다.
+        if self.scope.is_tenant() {
+            self.acl(&ctx)?;
+        }
         let mut w = es.inner.lock().unwrap();
         Self::cleanup(&ctx, &mut w, self.sid);
         Ok(())
@@ -2002,8 +2280,18 @@ impl Session {
             if id == ctx.id {
                 continue;
             }
-            let Ok(octx) = self.engine.ctx(id) else {
+            // 공용A: 다른 사용자의 그래프는 이 세션의 키로 열 수도 없고 내 그래프를 핀할 수도 없다(링크는
+            // 같은 사용자 안에서만 걸린다) — 열어 보지 않는다.
+            if self.scope.is_tenant() && !self.visible(id) {
                 continue;
+            }
+            let octx = match self.engine.ctx_unscoped(id) {
+                Ok(c) => c,
+                // 내 그래프를 "키 때문에" 열지 못하면 그 그래프가 건 핀을 모른 채 계획을 세우게 된다 —
+                // 계획이 틀리면 gc_run이 핀된 블롭을 지울 수 있으므로 실패로 멈춘다.
+                Err(e) if is_key_failure(&e) && self.owns_graph(id) => return Err(e),
+                // 그 밖의 열기 실패(깨진 그래프 등)는 이전처럼 건너뛴다.
+                Err(_) => continue,
             };
             let Ok(Some(head)) = octx.backend.get_ref("main") else {
                 continue;
@@ -2160,6 +2448,12 @@ impl Session {
             let a: GraphAddr = addr
                 .parse()
                 .map_err(|e| EngineError::Link(format!("잘못된 링크 주소 {addr}: {e}")))?;
+            // 공용A: 이름 공간 밖 링크는 대상이 있든 없든 같은 문구로 거부한다(존재 확인보다 먼저).
+            if !self.scope.allows(&a.ns) {
+                return Err(EngineError::Link(
+                    "링크 대상이 이 사용자의 이름 공간 밖입니다".into(),
+                ));
+            }
             let key = format!("{}/{}", a.ns, a.slug);
             let gid = match self.engine.lookup(&a.ns, &a.slug) {
                 Lookup::Found(id) => id,
@@ -2175,7 +2469,13 @@ impl Session {
             if gid == ctx.id {
                 continue; // 그래프 내부 참조는 lockfile 불요
             }
-            let tctx = self.engine.ctx(gid)?;
+            let tctx = self.engine.ctx_unscoped(gid)?;
+            if self.scope.is_tenant() {
+                // 같은 이름 공간이라도 소유자가 다르면(옛 데이터) 링크할 수 없다.
+                self.acl(&tctx).map_err(|_| {
+                    EngineError::Link("링크 대상이 이 사용자의 이름 공간 밖입니다".into())
+                })?;
+            }
             let branch = a.branch.as_deref().unwrap_or("main").to_string();
             let head = tctx
                 .backend
@@ -2335,9 +2635,12 @@ impl Session {
             let (Ok(nu), Ok(pinned_hash)) = (nu.parse::<Uuid>(), nh.parse::<Hash256>()) else {
                 continue;
             };
-            let Ok(tctx) = self.engine.ctx(gid) else {
+            let Ok(tctx) = self.engine.ctx_unscoped(gid) else {
                 continue;
             };
+            if self.scope.is_tenant() && self.acl(&tctx).is_err() {
+                continue; // 공용A: 내 소유가 아닌 대상의 머리·해시는 알리지 않는다
+            }
             let Ok(Some(cur_head)) = tctx.backend.get_ref(&branch) else {
                 continue;
             };
@@ -2379,7 +2682,10 @@ impl Session {
             if id == committed.id {
                 continue;
             }
-            let Ok(octx) = self.engine.ctx(id) else {
+            if self.scope.is_tenant() && !self.visible(id) {
+                continue; // 공용A: 다른 사용자의 그래프는 열지 않는다(통지는 같은 사용자 안에서만 의미가 있다)
+            }
+            let Ok(octx) = self.engine.ctx_unscoped(id) else {
                 continue;
             };
             let Ok(Some(head)) = octx.backend.get_ref("main") else {
@@ -2429,7 +2735,10 @@ impl Session {
         let gid: GraphId = map_str(&tmap, "graph")
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| EngineError::Link("lockfile 파싱 실패".into()))?;
-        let tctx = self.engine.ctx(gid)?;
+        let tctx = self.engine.ctx_unscoped(gid)?;
+        if self.scope.is_tenant() {
+            self.acl(&tctx)?;
+        }
         let tstate = self.engine.materialize_state(&tctx, to)?;
         let mut tmap = tmap;
         tmap.insert(SmolStr::new("pin"), Value::Str(to.to_string()));

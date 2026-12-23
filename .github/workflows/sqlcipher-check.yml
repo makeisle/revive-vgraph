@@ -1,0 +1,42 @@
+# 저장 암호화(SQLCipher) 기능의 리눅스 빌드·시험 확인용. 릴리스·배포와 무관하다.
+# - 읽기 권한만 쓰고, 아티팩트 업로드·릴리스 발행·다른 워크플로 호출을 하지 않는다.
+# - OpenSSL 은 소스로 함께 빌드(vendored)해 정적 연결한다(runner 에 perl·make 가 있다).
+name: sqlcipher-check
+
+on:
+  push:
+    branches: ['task/P-VHUB/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-gnu:
+    name: x86_64-unknown-linux-gnu (sqlcipher-vendored)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sqlcipher-vendored
+
+      # 기능을 켠 빌드: 암호화 시험(vgraph-store)과 --require-data-key 시험(vgraph-mcp)이 실제로 실행된다.
+      - name: Test with sqlcipher-vendored
+        run: >
+          cargo test --locked -p vgraph-store -p vgraph-mcp
+          --features vgraph-store/sqlcipher-vendored,vgraph-mcp/sqlcipher-vendored
+          --test encryption --test require_data_key
+
+      # 기능을 끈 빌드: 키를 받으면 평문으로 저장하지 않고 거부하는지 확인한다.
+      - name: Test without sqlcipher
+        run: >
+          cargo test --locked -p vgraph-store -p vgraph-mcp
+          --test encryption --test require_data_key

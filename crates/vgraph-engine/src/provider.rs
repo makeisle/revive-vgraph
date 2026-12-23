@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vgraph_core::GraphId;
+use vgraph_store::sqlite::DataKey;
 use vgraph_store::{SqliteBackend, StorageBackend, StoreError, StoreResult};
 
 #[derive(Debug, Clone)]
@@ -19,6 +20,21 @@ pub struct RegistryEntry {
 
 pub trait GraphStoreProvider: Send + Sync {
     fn open_graph(&self, id: GraphId) -> StoreResult<Arc<dyn StorageBackend + Send + Sync>>;
+
+    /// 데이터 키로 연다. 키가 없으면 `open_graph`와 같다. 키를 다룰 줄 모르는 공급자는 키를 받으면
+    /// 평문으로 열지 않고 거부한다(기본 구현).
+    fn open_graph_keyed(
+        &self,
+        id: GraphId,
+        key: Option<&DataKey>,
+    ) -> StoreResult<Arc<dyn StorageBackend + Send + Sync>> {
+        match key {
+            None => self.open_graph(id),
+            Some(_) => Err(StoreError::Backend(
+                "이 저장소 공급자는 데이터 키를 지원하지 않습니다".into(),
+            )),
+        }
+    }
     fn registry(&self) -> StoreResult<Vec<RegistryEntry>>;
     fn register(&self, e: &RegistryEntry) -> StoreResult<()>;
 
@@ -130,6 +146,15 @@ impl GraphStoreProvider for FsProvider {
     fn open_graph(&self, id: GraphId) -> StoreResult<Arc<dyn StorageBackend + Send + Sync>> {
         let path = self.root.join(format!("{id}.db"));
         Ok(Arc::new(SqliteBackend::open(&path)?))
+    }
+
+    fn open_graph_keyed(
+        &self,
+        id: GraphId,
+        key: Option<&DataKey>,
+    ) -> StoreResult<Arc<dyn StorageBackend + Send + Sync>> {
+        let path = self.root.join(format!("{id}.db"));
+        Ok(Arc::new(SqliteBackend::open_keyed(&path, key)?))
     }
 
     fn registry(&self) -> StoreResult<Vec<RegistryEntry>> {

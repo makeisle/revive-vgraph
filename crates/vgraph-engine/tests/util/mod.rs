@@ -35,6 +35,7 @@ pub fn engine_at(root: &Path, auto_upsert: bool, idgen_start: u64) -> Engine {
         Arc::new(TestClock::default()),
         EngineOptions {
             auto_upsert_head: auto_upsert,
+            ..EngineOptions::default()
         },
     )
     .unwrap()

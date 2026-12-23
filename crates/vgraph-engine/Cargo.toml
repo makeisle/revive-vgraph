@@ -14,5 +14,10 @@ serde_json.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 
+[features]
+# 고객별 데이터 키 저장 암호화(SQLCipher) — vgraph-store 의 기능을 그대로 전달한다. 기본은 꺼짐.
+sqlcipher = ["vgraph-store/sqlcipher"]
+sqlcipher-vendored = ["vgraph-store/sqlcipher-vendored"]
+
 [dev-dependencies]
 tempfile.workspace = true
